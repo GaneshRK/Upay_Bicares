@@ -1,0 +1,28 @@
+{% extends 'base.html' %}
+{% block title %}Financial Reports | UPAY BICARES{% endblock %}
+{% block content %}
+<div class="page-head"><div><div class="section-label">FINANCIAL MANAGEMENT</div><h2>Payment Reconciliation & Reports</h2><p class="muted">Verified collections, payment status and loan repayment performance.</p></div></div>
+<div class="panel mb-4">
+  <form method="get" class="row g-3 align-items-end">
+    <div class="col-sm-4 col-lg-3"><label class="form-label" for="start_date">From date</label><input class="form-control" type="date" id="start_date" name="start_date" value="{{ start_date|date:'Y-m-d' }}"></div>
+    <div class="col-sm-4 col-lg-3"><label class="form-label" for="end_date">To date</label><input class="form-control" type="date" id="end_date" name="end_date" value="{{ end_date|date:'Y-m-d' }}"></div>
+    <div class="col-sm-4 col-lg-2"><button class="btn btn-primary w-100" type="submit">Apply filters</button></div>
+    <div class="col-lg-4 d-flex gap-2"><button class="btn btn-outline-success" name="export" value="xlsx">Export Excel</button><button class="btn btn-outline-danger" name="export" value="pdf">Export PDF</button></div>
+  </form>
+</div>
+<div class="row g-3 mb-4">
+  <div class="col-6 col-xl-3"><div class="stat"><span>Verified collections</span><strong>₹{{ total|floatformat:2 }}</strong></div></div>
+  <div class="col-6 col-xl-3"><div class="stat"><span>Cash collections</span><strong>₹{{ cash_total|floatformat:2 }}</strong></div></div>
+  <div class="col-6 col-xl-3"><div class="stat"><span>UPI collections</span><strong>₹{{ upi_total|floatformat:2 }}</strong></div></div>
+  <div class="col-6 col-xl-3"><div class="stat"><span>Other methods</span><strong>₹{{ other_total|floatformat:2 }}</strong></div></div>
+  <div class="col-6 col-xl-3"><div class="stat"><span>Pending verification</span><strong>₹{{ pending_total|floatformat:2 }} <small>({{ pending.count }})</small></strong></div></div>
+  <div class="col-6 col-xl-3"><div class="stat"><span>Rejected payments</span><strong>₹{{ rejected_total|floatformat:2 }} <small>({{ rejected.count }})</small></strong></div></div>
+</div>
+<div class="row g-3 mb-4">
+ <div class="col-lg-6"><div class="panel h-100"><h5>Daily collection summary</h5><div class="table-responsive"><table class="table table-sm align-middle"><thead><tr><th>Date</th><th>Transactions</th><th class="text-end">Verified amount</th></tr></thead><tbody>{% for row in daily_rows %}<tr><td>{{ row.day|date:'d M Y' }}</td><td>{{ row.count }}</td><td class="text-end">₹{{ row.amount|floatformat:2 }}</td></tr>{% empty %}<tr><td colspan="3" class="text-muted">No verified collections in this period.</td></tr>{% endfor %}</tbody></table></div></div></div>
+ <div class="col-lg-6"><div class="panel h-100"><h5>Collector-wise collection</h5><div class="table-responsive"><table class="table table-sm align-middle"><thead><tr><th>Collector</th><th>Transactions</th><th class="text-end">Amount</th></tr></thead><tbody>{% for row in collector_rows %}<tr><td>{{ row.receiving_collector__first_name }} {{ row.receiving_collector__last_name }} <small class="text-muted">{{ row.receiving_collector__public_id }}</small></td><td>{{ row.count }}</td><td class="text-end">₹{{ row.amount|floatformat:2 }}</td></tr>{% empty %}<tr><td colspan="3" class="text-muted">No collector collections in this period.</td></tr>{% endfor %}</tbody></table></div></div></div>
+</div>
+<div class="panel mb-4"><h5>Payment method reconciliation</h5><div class="table-responsive"><table class="table table-sm"><thead><tr><th>Method</th><th>Verified transactions</th><th class="text-end">Verified amount</th></tr></thead><tbody>{% for row in method_rows %}<tr><td>{{ row.method }}</td><td>{{ row.count }}</td><td class="text-end">₹{{ row.amount|floatformat:2 }}</td></tr>{% empty %}<tr><td colspan="3">No verified payments.</td></tr>{% endfor %}</tbody></table></div><p class="small text-muted mb-0">Reconciliation is based on recorded verified payment entries. It does not independently confirm bank or UPI settlement.</p></div>
+<div class="panel mb-4"><h5>Loan repayment performance</h5><div class="table-responsive"><table class="table table-sm align-middle"><thead><tr><th>Loan</th><th>Customer</th><th>Contract value</th><th>Paid</th><th>Outstanding</th><th>Repaid</th></tr></thead><tbody>{% for row in loan_rows %}<tr><td>LN{{ row.loan.id|stringformat:'06d' }}</td><td>{{ row.loan.customer.get_full_name|default:row.loan.customer.username }}</td><td>₹{{ row.loan.total_payable|floatformat:2 }}</td><td>₹{{ row.paid|floatformat:2 }}</td><td>₹{{ row.balance|floatformat:2 }}</td><td>{{ row.repayment_percent|floatformat:1 }}%</td></tr>{% empty %}<tr><td colspan="6">No loans in your reporting scope.</td></tr>{% endfor %}</tbody></table></div></div>
+<div class="panel"><h5>Payment transactions in selected period</h5><div class="table-responsive"><table class="table table-sm align-middle"><thead><tr><th>Payment</th><th>Customer</th><th>Loan</th><th>Amount</th><th>Method</th><th>Status</th><th>Recorded</th></tr></thead><tbody>{% for p in payments %}<tr><td>{{ p.payment_id }}</td><td>{{ p.customer.get_full_name|default:p.customer.username }}</td><td>LN{{ p.loan_id|stringformat:'06d' }}</td><td>₹{{ p.amount|floatformat:2 }}</td><td>{{ p.get_method_display }}</td><td>{{ p.get_status_display }}</td><td>{{ p.created_at|date:'d M Y, H:i' }}</td></tr>{% empty %}<tr><td colspan="7">No payment transactions in this period.</td></tr>{% endfor %}</tbody></table></div></div>
+{% endblock %}

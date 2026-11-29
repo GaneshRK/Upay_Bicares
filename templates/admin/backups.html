@@ -1,0 +1,21 @@
+{% extends 'base.html' %}
+{% block title %}Database Backups | UPAY BICARES{% endblock %}
+{% block content %}
+<div class="container-fluid px-0">
+  <div class="d-flex flex-wrap justify-content-between align-items-center gap-3 mb-4">
+    <div><p class="text-uppercase small fw-semibold text-success mb-1">System administration</p><h1 class="h3 fw-bold mb-1">Data Backup & Recovery</h1><p class="text-muted mb-0">Create protected database snapshots and review backup history.</p></div>
+    <form method="post">{% csrf_token %}<button class="btn btn-success px-4" type="submit"><i class="bi bi-database-down me-2"></i>Create database backup</button></form>
+  </div>
+  <div class="alert alert-warning"><strong>Recovery safety:</strong> Restoring a backup replaces current database contents. Before restoring, create a fresh backup, stop application traffic, and use the documented command-line restore procedure. Restore is intentionally not available as a browser action.</div>
+  <div class="row g-3 mb-4">
+    <div class="col-md-4"><div class="card border-0 shadow-sm h-100"><div class="card-body"><div class="text-muted small">Available backup files</div><div class="display-6 fw-bold">{{ backup_count }}</div></div></div></div>
+    <div class="col-md-8"><div class="card border-0 shadow-sm h-100"><div class="card-body"><div class="fw-semibold mb-2">Supported databases</div><div>SQLite: consistent `.sqlite3` snapshot using SQLite backup API.</div><div>PostgreSQL: custom-format dump created with `pg_dump`.</div></div></div></div>
+  </div>
+  <div class="card border-0 shadow-sm mb-4"><div class="card-header bg-white fw-semibold py-3">Available backups</div><div class="table-responsive"><table class="table align-middle mb-0"><thead><tr><th>Filename</th><th>Last modified</th><th>Size</th><th class="text-end">Action</th></tr></thead><tbody>
+  {% for backup in backup_files %}<tr><td class="fw-semibold">{{ backup.name }}</td><td>{{ backup.modified|date:'d M Y, h:i A' }}</td><td>{{ backup.size|filesizeformat }}</td><td class="text-end"><a class="btn btn-sm btn-outline-primary" href="{% url 'download_database_backup' backup.name %}"><i class="bi bi-download me-1"></i>Download</a></td></tr>{% empty %}<tr><td colspan="4" class="text-center text-muted py-4">No backups found. Create your first backup.</td></tr>{% endfor %}
+  </tbody></table></div></div>
+  <div class="card border-0 shadow-sm"><div class="card-header bg-white fw-semibold py-3">Backup and recovery history</div><div class="table-responsive"><table class="table align-middle mb-0"><thead><tr><th>Date & time</th><th>Event</th><th>Performed by</th><th>Details</th></tr></thead><tbody>
+  {% for item in history %}<tr><td>{{ item.created_at|date:'d M Y, h:i A' }}</td><td>{{ item.get_action_display|default:item.action }}</td><td>{{ item.actor|default:'System / CLI' }}</td><td class="small">{{ item.entity_id|default:item.details.error|default:'—' }}</td></tr>{% empty %}<tr><td colspan="4" class="text-center text-muted py-4">No backup activity recorded yet.</td></tr>{% endfor %}
+  </tbody></table></div></div>
+</div>
+{% endblock %}

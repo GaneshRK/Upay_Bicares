@@ -1,0 +1,53 @@
+{% extends 'base.html' %}
+{% block title %}Notifications | UPAY BICARES{% endblock %}
+{% block content %}
+<div class="page-head d-flex flex-wrap justify-content-between align-items-center gap-3">
+  <div><div class="section-label">COMMUNICATION CENTRE</div><h2>Notifications</h2><p class="muted mb-0">Payment updates, loan decisions, assignments and EMI reminders.</p></div>
+  <div class="d-flex align-items-center gap-2"><span class="badge rounded-pill bg-primary">{{ unread_count }} unread</span>
+    {% if unread_count %}<form method="post" action="{% url 'mark_all_notifications_read' %}">{% csrf_token %}<button class="btn btn-outline-primary btn-sm" type="submit">Mark all as read</button></form>{% endif %}
+  </div>
+</div>
+{% if user.role == 'ADMIN' %}
+<div class="panel mb-4">
+  <h5><i class="bi bi-megaphone me-2"></i>Send announcement</h5>
+  <p class="small text-muted">Create an in-app notification for all active accounts or a selected account role. Delivery is recorded in the audit log.</p>
+  <form method="post" action="{% url 'send_broadcast_notification' %}" class="row g-3">
+    {% csrf_token %}
+    <div class="col-md-3"><label class="form-label" for="target">Recipients</label><select class="form-select" name="target" id="target"><option value="ALL">All active users</option><option value="CUSTOMER">Customers</option><option value="COLLECTOR">Collectors</option></select></div>
+    <div class="col-md-9"><label class="form-label" for="title">Notification title</label><input class="form-control" id="title" name="title" maxlength="150" required></div>
+    <div class="col-12"><label class="form-label" for="message">Message</label><textarea class="form-control" id="message" name="message" rows="3" maxlength="3000" minlength="5" required></textarea></div>
+    <div class="col-12"><button class="btn btn-primary" type="submit"><i class="bi bi-send me-1"></i>Send notification</button></div>
+  </form>
+</div>
+{% endif %}
+<div class="panel mb-4">
+  <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3"><h5 class="mb-0">My notification inbox</h5>
+    <div class="btn-group btn-group-sm" role="group" aria-label="Notification filter">
+      <a class="btn {% if status_filter == 'all' %}btn-primary{% else %}btn-outline-primary{% endif %}" href="?status=all">All</a>
+      <a class="btn {% if status_filter == 'unread' %}btn-primary{% else %}btn-outline-primary{% endif %}" href="?status=unread">Unread</a>
+      <a class="btn {% if status_filter == 'read' %}btn-primary{% else %}btn-outline-primary{% endif %}" href="?status=read">Read</a>
+    </div>
+  </div>
+  <div class="list-group list-group-flush">
+    {% for item in notifications %}
+      <div class="list-group-item px-0 py-3 {% if not item.read %}bg-light{% endif %}">
+        <div class="d-flex justify-content-between align-items-start gap-3">
+          <div class="flex-grow-1"><div class="d-flex align-items-center gap-2"><strong>{{ item.title }}</strong>{% if not item.read %}<span class="badge bg-primary">New</span>{% endif %}</div>
+            <p class="mb-1 mt-1">{{ item.message|linebreaksbr }}</p><small class="text-muted">{{ item.created_at|date:'d M Y, h:i A' }}</small>
+          </div>
+          {% if not item.read %}<form method="post" action="{% url 'mark_notification_read' item.pk %}">{% csrf_token %}<input type="hidden" name="next" value="notifications"><button class="btn btn-sm btn-outline-secondary" type="submit">Mark read</button></form>{% else %}<span class="text-muted small">Read</span>{% endif %}
+        </div>
+      </div>
+    {% empty %}<div class="text-center text-muted py-5"><i class="bi bi-bell-slash fs-2 d-block mb-2"></i>No notifications in this view.</div>{% endfor %}
+  </div>
+</div>
+{% if user.role == 'ADMIN' %}
+<div class="panel">
+  <h5>Recent notification delivery history</h5><p class="small text-muted">Latest 300 in-app notifications across active and inactive accounts. Read status is managed by each recipient.</p>
+  <div class="table-responsive"><table class="table table-sm align-middle"><thead><tr><th>Recipient</th><th>Notification</th><th>Message</th><th>Created</th><th>Status</th></tr></thead><tbody>
+  {% for item in global_history %}<tr><td>{{ item.user.get_full_name|default:item.user.username }}<small class="d-block text-muted">{{ item.user.public_id|default:item.user.role }}</small></td><td>{{ item.title }}</td><td class="text-wrap" style="min-width:220px">{{ item.message|truncatechars:130 }}</td><td class="text-nowrap">{{ item.created_at|date:'d M Y, H:i' }}</td><td>{% if item.read %}<span class="badge bg-secondary">Read</span>{% else %}<span class="badge bg-primary">Unread</span>{% endif %}</td></tr>
+  {% empty %}<tr><td colspan="5" class="text-center text-muted">No notification history yet.</td></tr>{% endfor %}
+  </tbody></table></div>
+</div>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,10 @@
+{% extends 'base.html' %}
+{% block title %}Overdue EMI Management · UPAY BICARES{% endblock %}
+{% block content %}
+<div class="page-head"><div><div class="section-label">COLLECTION MANAGEMENT</div><h2>Overdue EMI Management</h2><p class="muted">Unpaid installments with a due date before {{ today|date:'d M Y' }}. Pending payment submissions do not reduce overdue amounts.</p></div></div>
+<div class="row g-3 mb-4"><div class="col-md-6"><div class="stat"><span>Overdue installments</span><strong>{{ overdue_count }}</strong></div></div><div class="col-md-6"><div class="stat"><span>Total overdue amount</span><strong>₹{{ overdue_total|floatformat:2 }}</strong></div></div></div>
+<div class="panel"><div class="d-flex justify-content-between align-items-center mb-3"><h5 class="mb-0">Overdue accounts</h5><span class="muted small">Scope: {% if user.role == 'COLLECTOR' %}your assigned loans / supervised group{% else %}all active loans{% endif %}</span></div>
+<div class="table-responsive"><table class="table align-middle"><thead><tr><th>Customer</th><th>Loan</th><th>Installment</th><th>Due date</th><th>Scheduled</th><th>Paid</th><th>Overdue amount</th><th>Action</th></tr></thead><tbody>
+{% for installment, amount in overdue_rows %}<tr><td><b>{{ installment.loan.customer.get_full_name|default:installment.loan.customer.public_id }}</b><small class="d-block muted">{{ installment.loan.customer.public_id }}</small></td><td>LN{{ installment.loan_id|stringformat:'06d' }}</td><td>#{{ installment.number }}</td><td>{{ installment.due_date|date:'d M Y' }}</td><td>₹{{ installment.scheduled_amount|floatformat:2 }}</td><td>₹{{ installment.paid|floatformat:2 }}</td><td class="fw-bold text-danger">₹{{ amount|floatformat:2 }}</td><td><form method="post" action="{% url 'send_emi_reminder' installment.id %}">{% csrf_token %}<button class="btn btn-sm btn-outline-navy" type="submit">Send in-app reminder</button></form></td></tr>{% empty %}<tr><td colspan="8" class="text-center muted py-4">No overdue installments in your access scope.</td></tr>{% endfor %}
+</tbody></table></div></div>
+{% endblock %}

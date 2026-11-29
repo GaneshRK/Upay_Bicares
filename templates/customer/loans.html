@@ -1,0 +1,106 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <div class="section-label">CUSTOMER PORTAL</div>
+    <h2>My Loans</h2>
+    <p class="muted">Track your repayment, upcoming installments and payment history.</p>
+  </div>
+  <a class="btn btn-green" href="{% url 'apply_loan' %}">Apply for Loan</a>
+</div>
+
+{% for application in legacy_approved_applications %}
+<div class="alert alert-info mb-3">
+  <strong>Application {{ application.application_id }} approved.</strong>
+  This application was approved before automatic loan sanction was enabled. The loan account and EMI schedule are awaiting one-time sanction by UPAY staff. You will receive a notification when the loan is activated.
+</div>
+{% endfor %}
+
+{% for item in loan_cards %}
+{% with loan=item.loan next=item.next_installment %}
+<div class="panel mb-4">
+  <div class="d-flex flex-wrap justify-content-between align-items-start gap-3">
+    <div>
+      <div class="section-label">LOAN ACCOUNT</div>
+      <h5 class="mb-1">LN{{ loan.id|stringformat:'06d' }}</h5><a class="btn btn-sm btn-outline-navy mt-2" href="{% url 'loan_statement' loan.id %}">View account statement</a>
+      <span class="muted">{{ loan.frequency|title }} · {{ loan.duration }} installments · Started {{ loan.start_date|date:'d M Y' }}</span>
+    </div>
+    <div class="text-md-end">
+      <div class="muted small">Outstanding balance</div>
+      <div class="fs-4 fw-bold">₹{{ loan.balance|floatformat:2 }}</div>
+      <span class="status">{{ loan.get_status_display }}</span>
+    </div>
+  </div>
+
+  {% if item.overdue_items %}
+  <div class="alert alert-warning mt-3 mb-2"><strong>Overdue EMI:</strong> ₹{{ item.overdue_total|floatformat:2 }} across {{ item.overdue_items|length }} installment(s). Please clear the overdue amount or contact your Collector.
+    <ul class="mb-0 mt-2">{% for overdue_installment, overdue_amount in item.overdue_items %}<li>Installment #{{ overdue_installment.number }} · Due {{ overdue_installment.due_date|date:'d M Y' }} · Outstanding ₹{{ overdue_amount|floatformat:2 }}</li>{% endfor %}</ul>
+  </div>
+  {% endif %}
+  <div class="row g-3 mt-2">
+    <div class="col-6 col-md-4 col-lg-2"><small class="muted d-block">Principal</small><b>₹{{ loan.principal|floatformat:2 }}</b></div>
+    <div class="col-6 col-md-4 col-lg-2"><small class="muted d-block">Interest</small><b>₹{{ loan.total_interest|floatformat:2 }}</b></div>
+    <div class="col-6 col-md-4 col-lg-2"><small class="muted d-block">Total repayment</small><b>₹{{ loan.total_payable|floatformat:2 }}</b></div>
+    <div class="col-6 col-md-4 col-lg-2"><small class="muted d-block">Amount paid</small><b>₹{{ loan.paid_amount|floatformat:2 }}</b></div>
+    <div class="col-6 col-md-4 col-lg-2"><small class="muted d-block">Remaining</small><b>₹{{ loan.balance|floatformat:2 }}</b></div>
+    <div class="col-6 col-md-4 col-lg-2"><small class="muted d-block">Next payment</small><b>{% if next %}₹{{ item.next_payment_amount|floatformat:2 }}{% else %}—{% endif %}</b></div>
+  </div>
+
+  <div class="mt-3 p-3 rounded-3" style="background:var(--surface-soft, #f3f6f9)">
+    {% if next %}
+      <div class="d-flex flex-wrap justify-content-between gap-2"><span class="fw-semibold">Next due: {{ next.due_date|date:'d M Y' }}</span><span class="muted">Installment {{ next.number }} of {{ loan.duration }} · {{ next.status }}</span></div>
+    {% else %}
+      <span class="fw-semibold">All installments have been paid.</span>
+    {% endif %}
+  </div>
+
+  {% if loan.status == 'ACTIVE' and loan.balance > 0 %}
+  <div class="mt-3">
+    <button class="btn btn-green" type="button" data-bs-toggle="collapse" data-bs-target="#payLoan{{ loan.id }}" aria-expanded="false">Pay Now</button>
+    <button class="btn btn-outline-navy mt-2 mt-sm-0" type="button" data-bs-toggle="collapse" data-bs-target="#schedule{{ loan.id }}">View repayment schedule</button>
+    <div class="collapse mt-3" id="payLoan{{ loan.id }}">
+      <div class="border rounded-3 p-3">
+        <h6 class="fw-bold">Make your next EMI or an extra payment</h6>
+        <p class="small muted mb-2">Suggested next payment: <strong>₹{{ item.next_payment_amount|floatformat:2 }}</strong>. You can pay less or more. A short payment carries forward; an extra payment is credited to the next installment after verification.</p>
+        {% if receiver and receiver.collector.is_active and receiver.collector.upi_approved %}
+          <p class="small muted mb-2">Enter the amount you want to pay. You will see a confirmation page before your UPI app opens.</p>
+          <div class="alert alert-light border"><span class="small muted d-block">Approved receiving Collector</span><strong>{{ receiver.collector.get_full_name|default:receiver.collector.public_id }}</strong><span class="small muted d-block mt-1">UPI ID: {{ receiver.upi_id_snapshot|default:receiver.collector.upi_id }}</span></div>
+          <form method="post" action="{% url 'customer_loan_payment' loan.id %}" class="row g-2">
+            {% csrf_token %}
+            <div class="col-md-8"><label class="form-label" for="amount{{ loan.id }}">Payment amount (₹)</label><input class="form-control" id="amount{{ loan.id }}" name="amount" type="number" min="0.01" max="{{ loan.balance }}" step="0.01" value="{{ item.next_payment_amount }}" required><div class="form-text">Suggested next payment: ₹{{ item.next_payment_amount|floatformat:2 }} · Maximum outstanding loan balance: ₹{{ loan.balance|floatformat:2 }}</div></div>
+            <div class="col-md-4 d-flex align-items-end"><button class="btn btn-primary w-100" type="submit">Continue to payment</button></div>
+          </form>
+        {% else %}
+          <div class="alert alert-warning mb-0">Online payment is temporarily unavailable. Please contact UPAY support.</div>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+  {% else %}
+    <button class="btn btn-outline-navy mt-3" type="button" data-bs-toggle="collapse" data-bs-target="#schedule{{ loan.id }}">View repayment schedule</button>
+  {% endif %}
+
+  <div class="collapse mt-3" id="schedule{{ loan.id }}">
+    <div class="table-responsive">
+      <table class="table align-middle">
+        <thead><tr><th>Installment</th><th>Due date</th><th>Scheduled</th><th>Paid</th><th>Outstanding</th><th>Status</th></tr></thead>
+        <tbody>
+          {% for installment in loan.installments.all %}
+          <tr><td>#{{ installment.number }}</td><td>{{ installment.due_date|date:'d M Y' }}</td><td>₹{{ installment.scheduled_amount|floatformat:2 }}</td><td>₹{{ installment.paid|floatformat:2 }}</td><td>₹{{ installment.outstanding|floatformat:2 }}</td><td>{{ installment.status }}</td></tr>
+          {% empty %}<tr><td colspan="7" class="text-center muted">No repayment schedule available.</td></tr>{% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  {% if item.payments %}
+  <div class="mt-3"><h6 class="fw-bold">Recent payment history</h6><div class="table-responsive"><table class="table table-sm"><thead><tr><th>Payment ID</th><th>Date</th><th>Amount</th><th>Reference</th><th>Status</th><th>Receipt</th></tr></thead><tbody>
+    {% for payment in item.payments %}<tr><td>{{ payment.payment_id }}</td><td>{{ payment.created_at|date:'d M Y, h:i A' }}</td><td>₹{{ payment.amount|floatformat:2 }}</td><td>{{ payment.reference|default:'—' }}</td><td>{{ payment.get_status_display }}</td><td>{% if payment.status == 'VERIFIED' %}<a class="btn btn-sm btn-outline-navy" href="{% url 'payment_receipt' payment.id %}">Download PDF</a>{% else %}—{% endif %}</td></tr>{% endfor %}
+  </tbody></table></div></div>
+  {% endif %}
+</div>
+{% endwith %}
+{% empty %}
+<div class="panel empty"><h5>No loans yet</h5><p class="muted">Your approved and activated loans will appear here.</p><a class="btn btn-green" href="{% url 'apply_loan' %}">Apply for a loan</a></div>
+{% endfor %}
+{% endblock %}

@@ -1,0 +1,121 @@
+{% extends 'base.html' %}
+{% block title %}Collector Management | UPAY BICARES{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <div class="section-label">STAFF ADMINISTRATION</div>
+    <h2>Collector Management</h2>
+    <p class="muted">Create Collector accounts, verify UPI destinations, manage groups and configure individual permissions.</p>
+  </div>
+</div>
+
+<div class="row g-3 align-items-start">
+  <div class="col-xl-4">
+    <div class="panel">
+      <h5 class="mb-1">Create Collector</h5>
+      <p class="small muted mb-3">A unique Collector ID is generated automatically. UPI approval remains pending until an Admin verifies the destination.</p>
+      <form method="post" novalidate>
+        {% csrf_token %}
+        {% for field in collector_form %}
+          {% if field.name == 'is_supervisor' or field.name == 'can_switch_receiver' or field.name == 'is_active' %}
+            <div class="form-check mb-2">
+              {{ field }}
+              <label class="form-check-label" for="{{ field.id_for_label }}">{{ field.label }}</label>
+            </div>
+          {% else %}
+            <div class="mb-3">
+              <label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>
+              {{ field }}
+              {% if field.help_text %}<div class="form-text">{{ field.help_text }}</div>{% endif %}
+              {% for error in field.errors %}<div class="text-danger small mt-1">{{ error }}</div>{% endfor %}
+            </div>
+          {% endif %}
+        {% endfor %}
+        {% if collector_form.non_field_errors %}
+          {% for error in collector_form.non_field_errors %}<div class="alert alert-danger py-2">{{ error }}</div>{% endfor %}
+        {% endif %}
+        <button class="btn btn-green w-100" type="submit"><i class="bi bi-person-plus me-1"></i> Create Collector</button>
+      </form>
+      <div class="alert alert-info small mt-3 mb-0">UPI ID format is checked here. This format check does not verify bank-account ownership or prove that a payment has settled.</div>
+    </div>
+  </div>
+
+  <div class="col-xl-8">
+    <div class="panel">
+      <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+        <h5 class="mb-0">Collectors and permissions</h5>
+        <span class="badge bg-light text-dark">{{ collectors|length }} Collector(s)</span>
+      </div>
+      <div class="table-responsive">
+        <table class="table align-middle">
+          <thead><tr><th>Collector</th><th>UPI destination</th><th>Account / Group</th><th>Loan permissions</th></tr></thead>
+          <tbody>
+          {% for c in collectors %}
+            <tr>
+              <td style="min-width:175px">
+                <strong>{{ c.public_id }}</strong>
+                <div>{{ c.get_full_name|default:c.username }}</div>
+                <small class="muted">{{ c.email }}</small>
+                <div class="small">{{ c.phone|default:'No mobile number' }}</div>
+                {% if c.is_supervisor %}<span class="badge bg-info text-dark mt-1">Supervising Collector</span>{% endif %}
+              </td>
+              <td style="min-width:170px">
+                <div class="fw-semibold">{{ c.upi_id|default:'Not configured' }}</div>
+                {% if c.upi_approved %}<span class="badge bg-success">Approved</span>{% else %}<span class="badge bg-warning text-dark">Pending verification</span>{% endif %}
+                {% if c.upi_id %}
+                  <form method="post" action="{% url 'collector_upi_approval' c.id %}" class="mt-2">
+                    {% csrf_token %}
+                    {% if c.upi_approved %}<input type="hidden" name="approved" value="no"><button class="btn btn-sm btn-outline-danger" type="submit">Revoke approval</button>
+                    {% else %}<input type="hidden" name="approved" value="yes"><button class="btn btn-sm btn-outline-success" type="submit">Approve UPI</button>{% endif %}
+                  </form>
+                {% endif %}
+              </td>
+              <td style="min-width:150px">
+                {% for group in c.collector_groups.all %}<span class="badge bg-light text-dark">{{ group.name }}</span>{% empty %}<span class="small muted">No group</span>{% endfor %}
+                <div class="mt-2">{% if c.is_active %}<span class="badge bg-success">Active</span>{% else %}<span class="badge bg-secondary">Inactive</span>{% endif %}</div>
+                <form method="post" action="{% url 'collector_account_status' c.id %}" class="mt-2">
+                  {% csrf_token %}
+                  {% if c.is_active %}<input type="hidden" name="active" value="no"><button class="btn btn-sm btn-outline-danger" type="submit">Deactivate</button>
+                  {% else %}<input type="hidden" name="active" value="yes"><button class="btn btn-sm btn-outline-success" type="submit">Activate</button>{% endif %}
+                </form>
+                <form method="post" action="{% url 'collector_receiver_permission' c.id %}" class="mt-2 small">
+                  {% csrf_token %}
+                  <label class="d-block"><input type="checkbox" name="is_supervisor" {% if c.is_supervisor %}checked{% endif %}> Supervising Collector</label>
+                  <label class="d-block"><input type="checkbox" name="can_switch_receiver" {% if c.can_switch_receiver %}checked{% endif %}> May switch receiving Collector</label>
+                  <button class="btn btn-sm btn-outline-primary mt-1" type="submit">Save supervisor permissions</button>
+                </form>
+              </td>
+              <td style="min-width:250px">
+                <form method="post" action="{% url 'collector_permissions' c.id %}" class="small">
+                  {% csrf_token %}
+                  {% with p=c.loan_permissions %}
+                  <div class="row g-1">
+                    <div class="col-md-6">
+                      <label><input type="checkbox" name="can_view_applications" {% if p.can_view_applications %}checked{% endif %}> View applications</label><br>
+                      <label><input type="checkbox" name="can_review_applications" {% if p.can_review_applications %}checked{% endif %}> Review applications</label><br>
+                      <label><input type="checkbox" name="can_edit_applications" {% if p.can_edit_applications %}checked{% endif %}> Edit applications</label><br>
+                      <label><input type="checkbox" name="can_modify_terms" {% if p.can_modify_terms %}checked{% endif %}> Modify loan terms</label>
+                    </div>
+                    <div class="col-md-6">
+                      <label><input type="checkbox" name="can_approve_applications" {% if p.can_approve_applications %}checked{% endif %}> Approve applications</label><br>
+                      <label><input type="checkbox" name="can_reject_applications" {% if p.can_reject_applications %}checked{% endif %}> Reject applications</label><br>
+                      <label><input type="checkbox" name="can_activate_loans" {% if p.can_activate_loans %}checked{% endif %}> Activate loans</label><br>
+                      <label><input type="checkbox" name="can_verify_payments" {% if p.can_verify_payments %}checked{% endif %}> Verify received payments</label>
+                    </div>
+                  </div>
+                  {% endwith %}
+                  <button class="btn btn-sm btn-outline-primary mt-2" type="submit">Save permissions</button>
+                </form>
+              </td>
+            </tr>
+          {% empty %}
+            <tr><td colspan="4" class="text-center muted py-4">No Collectors created yet.</td></tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <p class="small muted mb-0">New Collectors receive all application permissions by default except loan activation. Collectors see their assigned applications. Supervising Collectors see applications assigned to members of their Collector Groups. Payment verification must be enabled separately for each Collector. UPI approval must be performed only after the destination has been independently verified.</p>
+    </div>
+  </div>
+</div>
+{% endblock %}

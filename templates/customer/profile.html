@@ -1,0 +1,42 @@
+{% extends 'base.html' %}
+{% block title %}My Profile | UPAY BICARES{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <div class="section-label">CUSTOMER ACCOUNT</div>
+    <h2>My Profile</h2>
+    <p class="muted">View and update your contact details.</p>
+  </div>
+  <span class="status">Customer ID: {{ customer.public_id }}</span>
+</div>
+<div class="row g-4">
+  <div class="col-lg-4">
+    <div class="panel h-100">
+      <div class="section-label">ACCOUNT DETAILS</div>
+      <h5 class="mt-2">{{ customer.get_full_name|default:customer.username }}</h5>
+      <div class="list-row"><span class="muted">Email</span><strong>{{ customer.email }}</strong></div>
+      <div class="list-row"><span class="muted">Mobile</span><strong>{{ customer.phone|default:'Not provided' }}</strong></div>
+      <p class="small muted mt-3 mb-0">Your email address is used for sign-in and is not changed from this page.</p>
+    </div>
+  </div>
+  <div class="col-lg-8">
+    <div class="panel">
+      <h5 class="mb-3">Edit personal details</h5>
+      <form method="post" novalidate>
+        {% csrf_token %}
+        {% for field in form %}
+          <div class="mb-3">
+            <label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>
+            {{ field }}
+            {% if field.help_text %}<div class="form-text">{{ field.help_text }}</div>{% endif %}
+            {% for error in field.errors %}<div class="text-danger small">{{ error }}</div>{% endfor %}
+          </div>
+        {% endfor %}
+        {% if form.non_field_errors %}<div class="alert alert-danger">{{ form.non_field_errors }}</div>{% endif %}
+        <button type="submit" class="btn btn-green">Save changes</button>
+        <a href="{% url 'dashboard' %}" class="btn btn-outline-secondary ms-2">Cancel</a>
+      </form>
+    </div>
+  </div>
+</div>
+{% endblock %}

@@ -1,0 +1,1 @@
+Suggested automated tests before production: customer object isolation; staff/admin role access; application approval creates one loan; weekly/monthly schedule sums to total payable; partial allocations never exceed installment due; duplicate callback idempotency; receiver switch concurrency; payment verification audit; transaction reversal; upload security.

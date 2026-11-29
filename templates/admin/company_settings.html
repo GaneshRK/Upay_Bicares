@@ -1,0 +1,36 @@
+{% extends 'base.html' %}
+{% block title %}Company Branding | UPAY BICARES{% endblock %}
+{% block content %}
+<div class="row justify-content-center">
+  <div class="col-12 col-xl-10">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-4">
+      <div><p class="text-uppercase small fw-bold text-success mb-1">Super Admin</p><h1 class="h3 mb-1">Company Branding</h1><p class="text-muted mb-0">Manage the logo and company identity displayed across Customer, Collector and Admin portals.</p></div>
+      <a href="{% url 'dashboard' %}" class="btn btn-outline-secondary">Back to dashboard</a>
+    </div>
+    <div class="row g-4">
+      <div class="col-12 col-lg-7">
+        <div class="card border-0 shadow-sm rounded-4"><div class="card-body p-4">
+          <form method="post" enctype="multipart/form-data" novalidate>{% csrf_token %}
+            {% for field in form %}<div class="mb-3">
+              <label class="form-label fw-semibold" for="{{ field.id_for_label }}">{{ field.label }}</label>
+              {{ field }}
+              {% if field.help_text %}<div class="form-text">{{ field.help_text }}</div>{% endif %}
+              {% for error in field.errors %}<div class="text-danger small mt-1">{{ error }}</div>{% endfor %}
+            </div>{% endfor %}
+            {% if form.non_field_errors %}<div class="alert alert-danger">{{ form.non_field_errors }}</div>{% endif %}
+            <div class="d-flex flex-wrap gap-2 mt-4"><button class="btn btn-primary" type="submit"><i class="bi bi-check2-circle me-1"></i>Save branding</button><a class="btn btn-light" href="{% url 'company_settings' %}">Reset</a></div>
+          </form>
+        </div></div>
+      </div>
+      <div class="col-12 col-lg-5">
+        <div class="card border-0 shadow-sm rounded-4"><div class="card-body p-4">
+          <h2 class="h5 mb-3">Current brand preview</h2>
+          <div class="brand-preview mb-3">{% if branding.logo %}<img src="{{ branding.logo.url }}" alt="{{ branding.company_name }} logo">{% else %}<div class="text-center"><div class="brand-symbol mx-auto mb-2">U</div><strong>{{ branding.company_name }}</strong></div>{% endif %}</div>
+          <h3 class="h6 mb-1">{{ branding.company_name }}</h3><p class="text-muted small mb-0">{{ branding.tagline }}</p>
+          <hr><p class="small text-muted mb-0">The updated branding appears in the shared navigation bar and footer on all portals. Replacing a logo does not change customer, Collector, loan or payment records.</p>
+        </div></div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}

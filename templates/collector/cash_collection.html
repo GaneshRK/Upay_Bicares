@@ -1,0 +1,27 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="page-head"><div><div class="section-label">COLLECTOR WORKSPACE</div><h2>Cash Collection</h2><p class="muted">Choose a customer, select their active loan, and record the cash received.</p></div></div>
+<div class="panel form-panel mb-4">
+  <form method="get" class="mb-3">
+    <label class="form-label" for="customer-picker">1. Select customer</label>
+    <select id="customer-picker" name="customer" class="form-select" required onchange="this.form.submit()">
+      <option value="">Choose customer</option>
+      {% for customer in form.fields.customer.queryset %}<option value="{{ customer.pk }}" {% if selected_customer|stringformat:'s' == customer.pk|stringformat:'s' %}selected{% endif %}>{{ customer.public_id }} · {{ customer.get_full_name|default:customer.username }}</option>{% endfor %}
+    </select>
+    <noscript><button class="btn btn-navy mt-2">Load customer loans</button></noscript>
+  </form>
+  {% if selected_customer %}
+  <hr><h5>2. Record cash received</h5>
+  <form method="post">{% csrf_token %}
+    <input type="hidden" name="customer" value="{{ selected_customer }}">
+    <div class="mb-3"><label class="form-label">Customer</label><div class="form-control bg-light">{% for c in form.fields.customer.queryset %}{% if c.pk|stringformat:'s' == selected_customer|stringformat:'s' %}{{ c.public_id }} · {{ c.get_full_name|default:c.username }}{% endif %}{% endfor %}</div></div>
+    <div class="mb-3"><label class="form-label">Loan</label>{{ form.loan }}{% if form.loan.errors %}<div class="text-danger small">{{ form.loan.errors|striptags }}</div>{% endif %}</div>
+    <div class="mb-3"><label class="form-label">Cash amount (₹)</label>{{ form.amount }}{% if form.amount.errors %}<div class="text-danger small">{{ form.amount.errors|striptags }}</div>{% endif %}</div>
+    <div class="mb-3"><label class="form-label">Collection note</label>{{ form.notes }}</div>
+    {% if form.non_field_errors %}<div class="alert alert-danger">{{ form.non_field_errors }}</div>{% endif %}
+    <button class="btn btn-green" type="submit">Record cash collection</button>
+  </form>
+  {% else %}<p class="muted mb-0">Select a customer to load their active loans.</p>{% endif %}
+</div>
+<div class="alert alert-info">Cash entries are first marked Pending Verification. Once an authorized Admin or Collector verifies receipt, the payment is allocated to the oldest unpaid EMI(s), and the customer's outstanding / next payment amount is recalculated from the ledger. Original scheduled EMI amounts are not edited.</div>
+{% endblock %}

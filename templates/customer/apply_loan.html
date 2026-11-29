@@ -1,0 +1,92 @@
+{% extends 'base.html' %}
+{% block title %}Loan Application | UPAY BICARES{% endblock %}
+{% block content %}
+<div class="page-head mb-4">
+  <div><div class="section-label">CUSTOMER PORTAL</div><h2 class="mb-1">{{ heading }}</h2><p class="muted mb-0">{{ subtitle }}</p></div>
+</div>
+<div class="row g-4">
+  <div class="col-xl-4">
+    <section class="panel p-4 h-100">
+      <div class="section-label mb-3">YOUR REGISTERED DETAILS</div>
+      <h5 class="mb-3">Applicant information</h5>
+      <div class="mb-3"><small class="text-muted d-block">Customer ID</small><strong>{{ customer.public_id|default:'Not assigned' }}</strong></div>
+      <div class="mb-3"><small class="text-muted d-block">Full name</small><strong>{{ customer.get_full_name|default:customer.username }}</strong></div>
+      <div class="mb-3"><small class="text-muted d-block">Email address</small><strong>{{ customer.email }}</strong></div>
+      <div class="mb-3"><small class="text-muted d-block">Mobile number</small><strong>{{ customer.phone|default:'Add a mobile number in My Profile' }}</strong></div>
+      <div class="mb-0"><small class="text-muted d-block">Saved address</small><span>{{ customer.address|default:'No address saved yet. Enter your current address in the form.'|linebreaksbr }}</span></div>
+      <hr>
+      <div class="small text-muted"><i class="bi bi-shield-lock me-1"></i>Registered identity details are filled from your account. Uploaded documents are stored privately and are not exposed through public media links.</div>
+    </section>
+  </div>
+  <div class="col-xl-8">
+    <form method="post" enctype="multipart/form-data" class="panel p-4 p-lg-5">
+      {% csrf_token %}
+      {% if form.non_field_errors %}<div class="alert alert-danger">{{ form.non_field_errors }}</div>{% endif %}
+      <div class="mb-4"><h5 class="mb-1">01. Personal details</h5><p class="text-muted small mb-0">Confirm your residential address and date of birth.</p></div>
+      <div class="row g-3">
+        {% for field in form %}
+          {% if field.name == 'address' or field.name == 'date_of_birth' %}
+          <div class="col-md-{% if field.name == 'address' %}12{% else %}6{% endif %}">
+            <label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}{% if field.field.required %}<span class="text-danger"> *</span>{% endif %}</label>
+            {{ field }}{% if field.help_text %}<div class="form-text">{{ field.help_text }}</div>{% endif %}{% if field.errors %}<div class="text-danger small">{{ field.errors|striptags }}</div>{% endif %}
+          </div>
+          {% endif %}
+        {% endfor %}
+      </div>
+      <hr class="my-4">
+      <div class="mb-3"><h5 class="mb-1">02. Employment and income</h5><p class="text-muted small mb-0">Provide accurate information for eligibility assessment.</p></div>
+      <div class="row g-3">
+        {% for field in form %}
+          {% if field.name == 'employment_type' or field.name == 'occupation' or field.name == 'monthly_income' %}
+          <div class="col-md-6"><label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}{% if field.field.required %}<span class="text-danger"> *</span>{% endif %}</label>{{ field }}{% if field.errors %}<div class="text-danger small">{{ field.errors|striptags }}</div>{% endif %}</div>
+          {% endif %}
+        {% endfor %}
+      </div>
+      <hr class="my-4">
+      <div class="mb-3"><h5 class="mb-1">03. Existing loans</h5><p class="text-muted small mb-0">Tell us if you currently have any other loan obligations.</p></div>
+      <div class="row g-3">
+        {% for field in form %}
+          {% if field.name == 'existing_loans' or field.name == 'existing_loan_details' %}
+          <div class="col-md-6"><label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% if field.errors %}<div class="text-danger small">{{ field.errors|striptags }}</div>{% endif %}</div>
+          {% endif %}
+        {% endfor %}
+      </div>
+      <hr class="my-4">
+      <div class="mb-3"><h5 class="mb-1">04. Loan requirements</h5><p class="text-muted small mb-0">Select the loan product and repayment schedule you are requesting.</p></div>
+      <div class="row g-3">
+        {% for field in form %}
+          {% if field.name == 'product' or field.name == 'requested_amount' or field.name == 'frequency' or field.name == 'duration' or field.name == 'purpose' %}
+          <div class="col-md-{% if field.name == 'purpose' %}12{% else %}6{% endif %}"><label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}{% if field.field.required %}<span class="text-danger"> *</span>{% endif %}</label>{{ field }}{% if field.help_text %}<div class="form-text">{{ field.help_text }}</div>{% endif %}{% if field.errors %}<div class="text-danger small">{{ field.errors|striptags }}</div>{% endif %}</div>
+          {% endif %}
+        {% endfor %}
+      </div>
+      <hr class="my-4">
+      <div class="mb-3"><h5 class="mb-1">05. Identity details and documents</h5><p class="text-muted small mb-0">Aadhaar and PAN numbers are optional. Upload supporting documents if available.</p></div>
+      <div class="row g-3">
+        {% for field in form %}
+          {% if field.name == 'aadhaar_number' or field.name == 'pan_number' or field.name == 'identity_document' or field.name == 'address_document' or field.name == 'income_document' %}
+          <div class="col-md-6"><label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% if field.help_text %}<div class="form-text">{{ field.help_text }}</div>{% endif %}{% if field.errors %}<div class="text-danger small">{{ field.errors|striptags }}</div>{% endif %}</div>
+          {% endif %}
+        {% endfor %}
+      </div>
+      <div class="alert alert-light border mt-4 small"><i class="bi bi-info-circle me-1"></i>Submitting an application does not mean the loan is approved. UPAY will review your details and contact you if additional information is required.</div>
+      <div class="d-flex flex-wrap justify-content-end gap-2"><a href="{% url 'dashboard' %}" class="btn btn-outline-secondary">Cancel</a><button type="submit" class="btn btn-green px-4"><i class="bi bi-send me-1"></i>Submit application</button></div>
+    </form>
+  </div>
+</div>
+<script>
+(function(){
+  const existing = document.getElementById('id_existing_loans');
+  const details = document.getElementById('id_existing_loan_details');
+  function toggleDetails(){ if(!existing || !details) return; const wrap=details.closest('.col-md-6'); if(wrap) wrap.hidden=existing.value!=='YES'; }
+  if(existing){existing.addEventListener('change',toggleDetails);toggleDetails();}
+  document.querySelectorAll('input[type=file]').forEach(input=>input.addEventListener('change',()=>{
+    const file=input.files && input.files[0]; if(!file) return;
+    const allowed=['application/pdf','image/jpeg','image/png'];
+    if(file.size>5*1024*1024 || !allowed.includes(file.type)){
+      alert('Choose a PDF, JPG or PNG file up to 5 MB.'); input.value='';
+    }
+  }));
+})();
+</script>
+{% endblock %}
