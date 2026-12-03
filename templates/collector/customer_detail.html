@@ -1,0 +1,78 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="page-head d-flex flex-wrap justify-content-between align-items-start gap-3">
+  <div>
+    <div class="section-label">CUSTOMER MANAGEMENT</div>
+    <h2>{{ customer.get_full_name|default:customer.username }}</h2>
+    <p class="muted mb-0">{{ customer.public_id }} · Customer profile and loan history</p>
+  </div>
+  <a class="btn btn-outline-secondary" href="{% url 'customers' %}">Back to customers</a>
+</div>
+
+<div class="row g-3 mb-4">
+  <div class="col-sm-6 col-lg-3"><div class="panel h-100"><small class="muted">Customer ID</small><div class="fs-5 fw-bold">{{ customer.public_id|default:'—' }}</div></div></div>
+  <div class="col-sm-6 col-lg-3"><div class="panel h-100"><small class="muted">Total loan accounts</small><div class="fs-5 fw-bold">{{ loan_count }}</div></div></div>
+  <div class="col-sm-6 col-lg-3"><div class="panel h-100"><small class="muted">Active loans</small><div class="fs-5 fw-bold">{{ active_loan_count }}</div></div></div>
+  <div class="col-sm-6 col-lg-3"><div class="panel h-100"><small class="muted">Total outstanding</small><div class="fs-5 fw-bold">₹{{ total_outstanding|floatformat:2 }}</div></div></div>
+</div>
+
+<div class="panel mb-4">
+  <h5 class="fw-bold">Customer information</h5>
+  <div class="row g-3">
+    <div class="col-md-4"><small class="muted d-block">Full name</small><strong>{{ customer.get_full_name|default:'—' }}</strong></div>
+    <div class="col-md-4"><small class="muted d-block">Phone number</small><strong>{{ customer.phone|default:'—' }}</strong></div>
+    <div class="col-md-4"><small class="muted d-block">Email address</small><strong>{{ customer.email|default:'—' }}</strong></div>
+    <div class="col-md-6"><small class="muted d-block">Address</small>{{ customer.address|default:'Not provided'|linebreaksbr }}</div>
+    <div class="col-md-3"><small class="muted d-block">Account created</small>{{ customer.date_joined|date:'d M Y' }}</div>
+    <div class="col-md-3"><small class="muted d-block">Account status</small>{% if customer.is_active %}Active{% else %}Inactive{% endif %}</div>
+  </div>
+</div>
+
+<div class="panel mb-4">
+  <h5 class="fw-bold">Loan accounts</h5>
+  <div class="table-responsive">
+    <table class="table align-middle">
+      <thead><tr><th>Loan ID</th><th>Principal</th><th>Total payout</th><th>Paid</th><th>Outstanding</th><th>Status</th><th>Next due</th><th></th></tr></thead>
+      <tbody>
+      {% for row in loan_rows %}
+      <tr>
+        <td>LN{{ row.loan.id|stringformat:'06d' }}</td>
+        <td>₹{{ row.loan.principal|floatformat:2 }}</td>
+        <td>₹{{ row.loan.total_payable|floatformat:2 }}</td>
+        <td>₹{{ row.loan.paid_amount|floatformat:2 }}</td>
+        <td>₹{{ row.loan.balance|floatformat:2 }}</td>
+        <td>{{ row.effective_status }}</td>
+        <td>{% if row.next_due %}{{ row.next_due|date:'d M Y' }} · ₹{{ row.next_amount|floatformat:2 }}{% else %}—{% endif %}</td>
+        <td><a class="btn btn-sm btn-outline-navy" href="{% url 'loan_statement' row.loan.id %}">Statement</a></td>
+      </tr>
+      {% empty %}
+      <tr><td colspan="8" class="text-center muted">No loan accounts available in your access scope.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="panel">
+  <h5 class="fw-bold">Loan applications</h5>
+  <div class="table-responsive">
+    <table class="table align-middle">
+      <thead><tr><th>Application ID</th><th>Product</th><th>Requested amount</th><th>Status</th><th>Submitted</th><th></th></tr></thead>
+      <tbody>
+      {% for application in applications %}
+      <tr>
+        <td>{{ application.application_id }}</td>
+        <td>{{ application.product|default:'—' }}</td>
+        <td>₹{{ application.requested_amount|floatformat:2 }}</td>
+        <td>{{ application.get_status_display }}</td>
+        <td>{{ application.created_at|date:'d M Y' }}</td>
+        <td><a class="btn btn-sm btn-outline-navy" href="{% url 'application_detail' application.id %}">Open</a></td>
+      </tr>
+      {% empty %}
+      <tr><td colspan="6" class="text-center muted">No applications found in your access scope.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

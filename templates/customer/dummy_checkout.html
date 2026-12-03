@@ -1,0 +1,35 @@
+{% extends 'base.html' %}
+{% block title %}Payment Checkout | UPAY BICARES{% endblock %}
+{% block content %}
+<div class="page-head customer-page-head">
+  <div>
+    <div class="section-label">SECURE CHECKOUT PREVIEW</div>
+    <h2>Payment Checkout</h2>
+    <p class="muted">Review your payment details before selecting a test result.</p>
+  </div>
+  <span class="badge bg-warning text-dark">TEST MODE</span>
+</div>
+<div class="row justify-content-center">
+  <div class="col-lg-7 col-xl-6">
+    <section class="panel">
+      <div class="d-flex justify-content-between align-items-start gap-3 flex-wrap">
+        <div><div class="small muted">UPAY BICARES</div><h4 class="mb-1">Payment Summary</h4><div class="small muted">Loan LN{{ payment.loan_id|stringformat:'06d' }}</div></div>
+        <span class="badge bg-info text-dark">Simulation Only</span>
+      </div>
+      <hr>
+      <div class="small muted">AMOUNT TO PAY</div>
+      <div class="display-5 fw-bold mb-3">₹{{ payment.amount|floatformat:2 }}</div>
+      <div class="d-flex justify-content-between py-2 border-bottom"><span class="muted">Payment Reference</span><strong>{{ payment.payment_id }}</strong></div>
+      <div class="d-flex justify-content-between py-2 border-bottom"><span class="muted">Payment Status</span><strong>Pending Verification</strong></div>
+      <div class="alert alert-warning mt-3 mb-3 small"><strong>Test Mode:</strong> No money will be transferred. Selecting Simulated Success will not mark the payment as verified or reduce your outstanding balance.</div>
+      <form method="post" class="d-grid gap-2">
+        {% csrf_token %}
+        <button class="btn btn-success btn-lg" type="submit" name="result" value="success">Simulate Success</button>
+        <button class="btn btn-outline-primary" type="submit" name="result" value="pending">Simulate Pending</button>
+        <button class="btn btn-outline-danger" type="submit" name="result" value="failure">Simulate Failure</button>
+      </form>
+      <a href="{% url 'customer_loans' %}" class="btn btn-link px-0 mt-2">Return to My Loans</a>
+    </section>
+  </div>
+</div>
+{% endblock %}

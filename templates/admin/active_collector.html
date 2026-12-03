@@ -1,33 +1,33 @@
 {% extends 'base.html' %}
-{% block title %}Active Receiving Collector | UPAY BICARES{% endblock %}
+{% block title %}Payment Verification Assignment | UPAY BICARES{% endblock %}
 {% block content %}
-<div class="page-head"><div><div class="section-label">PAYMENT ROUTING</div><h2>Active Receiving Collector</h2><p class="muted">Exactly one approved, active Collector receives new UPI payment instructions. Previous assignments remain in history.</p></div></div>
+<div class="page-head"><div><div class="section-label">PAYMENT ROUTING</div><h2>Payment Verification Assignment</h2><p class="muted">Select the Active Collector whose approved UPI ID receives all new customer UPI payments. Switching the Active Collector changes the destination for future QR payments; previous payments keep their original UPI ID.</p></div></div>
 <div class="row g-3">
-  <div class="col-lg-5"><div class="panel h-100"><h5>Current receiving Collector</h5>
+  <div class="col-lg-5"><div class="panel h-100"><h5>Current verification Collector</h5>
     {% if current %}
       <h3>{{ current.collector.get_full_name|default:current.collector.username }}</h3>
       <p class="mb-1"><strong>{{ current.collector.public_id }}</strong></p>
       <p class="mb-1">{{ current.collector.phone|default:'Mobile not provided' }}</p>
+      <p class="mb-1"><strong>Receiving UPI ID:</strong> {{ current.upi_id_snapshot|default:current.collector.upi_id }}</p>
       <p class="mb-1">{{ current.collector.email }}</p>
-      <div class="receiver-upi my-3">{{ current.upi_id_snapshot|default:current.collector.upi_id }}</div>
       <small class="muted">Active since {{ current.started_at|date:'d M Y, h:i A' }}</small>
-    {% else %}<p class="muted">No receiving Collector is currently configured.</p>{% endif %}
+    {% else %}<p class="muted">No payment-verification Collector is currently configured.</p>{% endif %}
   </div></div>
-  {% if can_switch_receiver %}<div class="col-lg-7"><div class="panel h-100"><h5>Change receiving Collector</h5>
+  {% if can_switch_receiver %}<div class="col-lg-7"><div class="panel h-100"><h5>Change Active UPI Receiving Collector</h5>
     <form method="post">{% csrf_token %}
-      <label class="form-label" for="collector-select">Select an eligible Collector</label>
-      <select id="collector-select" class="form-select mb-3" name="collector" required><option value="">Choose approved Collector</option>
-        {% for c in collectors %}<option value="{{ c.id }}" {% if current and current.collector_id == c.id %}selected{% endif %}>{{ c.get_full_name|default:c.username }} · {{ c.public_id }} · {{ c.phone }} · {{ c.upi_id }}</option>{% endfor %}
+      <label class="form-label" for="collector-select">Select an approved Collector with a UPI ID</label>
+      <select id="collector-select" class="form-select mb-3" name="collector" required><option value="">Choose approved UPI Collector</option>
+        {% for c in collectors %}<option value="{{ c.id }}" {% if current and current.collector_id == c.id %}selected{% endif %}>{{ c.get_full_name|default:c.username }} · {{ c.public_id }} · {{ c.phone }}</option>{% endfor %}
       </select>
       <label class="form-label" for="change-note">Reason / note (optional)</label>
-      <input id="change-note" class="form-control mb-3" name="note" maxlength="250" placeholder="Reason for changing receiving Collector">
-      <p class="small muted">Only active Collectors with an Admin-approved UPI destination are listed. New payments capture the receiving Collector and UPI ID at submission. Existing payments are never reassigned.</p>
-      <button class="btn btn-green" type="submit">Set Active Collector</button>
+      <input id="change-note" class="form-control mb-3" name="note" maxlength="250" placeholder="Reason for changing verification Collector">
+      <p class="small muted">This changes the receiving UPI ID for new QR payments. Existing payment records are never reassigned.</p>
+      <button class="btn btn-green" type="submit">Set Active UPI Collector</button>
     </form>
   </div></div>{% endif %}
 </div>
 <div class="panel mt-4"><div class="d-flex justify-content-between align-items-center mb-3"><h5 class="mb-0">Assignment history</h5><span class="badge bg-light text-dark">Latest 50 records</span></div>
-  <div class="table-responsive"><table class="table align-middle"><thead><tr><th>Collector</th><th>Contact</th><th>UPI destination</th><th>Started</th><th>Ended</th><th>Changed by</th><th>Status</th></tr></thead><tbody>
+  <div class="table-responsive"><table class="table align-middle"><thead><tr><th>Collector</th><th>Contact</th><th>UPI ID snapshot</th><th>Started</th><th>Ended</th><th>Changed by</th><th>Status</th></tr></thead><tbody>
   {% for item in history %}<tr><td><strong>{{ item.collector.public_id }}</strong><div>{{ item.collector.get_full_name|default:item.collector.username }}</div></td><td>{{ item.collector.phone|default:'—' }}</td><td>{{ item.upi_id_snapshot|default:'Not captured for this historical assignment' }}</td><td>{{ item.started_at|date:'d M Y, h:i A' }}</td><td>{{ item.ended_at|date:'d M Y, h:i A'|default:'—' }}</td><td>{{ item.changed_by.get_full_name|default:item.changed_by.username|default:'System' }}</td><td>{% if item.active %}<span class="badge bg-success">Current</span>{% else %}<span class="badge bg-secondary">Previous</span>{% endif %}</td></tr>
   {% empty %}<tr><td colspan="7" class="text-center muted">No assignment history yet.</td></tr>{% endfor %}
   </tbody></table></div>

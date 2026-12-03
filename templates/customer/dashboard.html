@@ -1,1 +1,59 @@
-{% extends 'base.html' %}{% block content %}<div class="page-head"><div><div class="section-label">CUSTOMER PORTAL</div><h2>Welcome back, {{ user.first_name|default:user.username }}</h2><p class="muted">Customer ID: {{ user.public_id }}</p></div><a class="btn btn-green" href="/customer/apply/">+ Apply for Loan</a></div><div class="row g-3 mb-4">{% for label,value in cards %}<div class="col-6 col-xl-3"><div class="stat"><span>{{ label }}</span><strong>{{ value }}</strong></div></div>{% endfor %}<div class="col-6 col-xl-3"><div class="stat"><span>Total Loan Amount</span><strong>₹{{ total_loan|floatformat:2 }}</strong></div></div><div class="col-6 col-xl-3"><div class="stat"><span>Total Paid</span><strong>₹{{ paid|floatformat:2 }}</strong></div></div><div class="col-6 col-xl-3"><div class="stat"><span>Remaining Balance</span><strong>₹{{ balance|floatformat:2 }}</strong></div></div></div><div class="row g-3"><div class="col-lg-7"><div class="panel"><div class="d-flex justify-content-between"><h5>My loans</h5><a href="/customer/loans/">View all</a></div>{% for loan in loans %}<div class="list-row"><div><b>LN{{ loan.id|stringformat:'06d' }}</b><small>{{ loan.frequency|title }} · {{ loan.duration }} installments</small></div><div class="text-end"><b>₹{{ loan.balance|floatformat:2 }}</b><small>{{ loan.status|title }}</small></div></div>{% empty %}<div class="empty"><i class="bi bi-wallet2"></i><p>No active loans yet.</p><a href="/customer/apply/">Apply for a loan</a></div>{% endfor %}</div></div><div class="col-lg-5"><div class="panel"><h5>Application updates</h5>{% for a in applications %}<div class="list-row"><div><b>APP{{ a.id|stringformat:'06d' }}</b><small>{{ a.created_at|date:'d M Y' }}</small></div><span class="status">{{ a.get_status_display }}</span></div>{% empty %}<p class="muted">Your submitted applications will appear here.</p>{% endfor %}</div></div></div>{% endblock %}
+{% extends 'base.html' %}
+{% block content %}
+<div class="page-head customer-page-head">
+  <div>
+    <div class="section-label">CUSTOMER PORTAL</div>
+    <h2>Welcome back, {{ user.first_name|default:user.username }}</h2>
+    <p class="muted">Customer ID: {{ user.public_id }}</p>
+  </div>
+  <a class="btn btn-green" href="{% url 'apply_loan' %}">Apply for Loan</a>
+</div>
+
+<section class="customer-dashboard-section">
+  <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+    <div>
+      <h5 class="mb-1">Your Loans</h5>
+      <p class="muted mb-0">Your key account details at a glance.</p>
+    </div>
+    <a href="{% url 'customer_loans' %}">View all loans</a>
+  </div>
+  <div class="row g-3">
+    {% for item in customer_loan_cards %}
+    <div class="col-12 col-lg-6">
+      <article class="panel customer-loan-card h-100">
+        <div class="customer-loan-heading">
+          <div>
+            <div class="section-label">LOAN ACCOUNT</div>
+            <h5 class="mb-0">LN{{ item.loan_id|stringformat:'06d' }}</h5>
+          </div>
+          <span class="customer-account-mark">UPAY BICARES</span>
+        </div>
+        <div class="customer-loan-metrics customer-loan-metrics-dashboard">
+          <div class="customer-metric"><span>Principal Amount</span><strong>₹{{ item.principal_amount|floatformat:2 }}</strong></div>
+          <div class="customer-metric"><span>{% if item.is_weekly %}Weekly Installment Amount{% else %}Installment Amount{% endif %}</span><strong>{% if item.weekly_installment_amount is not None %}₹{{ item.weekly_installment_amount|floatformat:2 }}{% else %}—{% endif %}</strong></div>
+        </div>
+        <div class="small muted mt-2">Loan status: <strong>{{ item.status_label }}</strong></div>
+        {% if item.latest_payment_status %}<div class="small muted mt-2">Latest payment: <strong>{{ item.latest_payment_status }}</strong>{% if item.latest_payment_date %} · {{ item.latest_payment_date|date:'d M Y' }}{% endif %}</div>{% endif %}
+        <div class="customer-loan-actions">
+          <a class="btn btn-outline-navy" href="{% url 'customer_loans' %}">View Loan</a>
+        </div>
+      </article>
+    </div>
+    {% empty %}
+    <div class="col-12"><div class="panel empty"><h5>No loans available</h5><p class="muted">Your approved and activated loans will appear here.</p><a class="btn btn-green" href="{% url 'apply_loan' %}">Apply for Loan</a></div></div>
+    {% endfor %}
+  </div>
+</section>
+
+<section class="panel mt-4">
+  <h5>Application Updates</h5>
+  {% for application in applications %}
+  <div class="list-row">
+    <div><b>APP{{ application.id|stringformat:'06d' }}</b><small>{{ application.created_at|date:'d M Y' }}</small></div>
+    <span class="status">{{ application.get_status_display }}</span>
+  </div>
+  {% empty %}
+  <p class="muted mb-0">Your submitted applications will appear here.</p>
+  {% endfor %}
+</section>
+{% endblock %}

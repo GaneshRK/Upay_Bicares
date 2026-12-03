@@ -1,13 +1,14 @@
 from decimal import Decimal
+from datetime import timedelta
 from io import BytesIO
 from django.shortcuts import render,redirect,get_object_or_404
+from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import authenticate,login,logout
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.forms import PasswordChangeForm, PasswordResetForm, SetPasswordForm
 from django.contrib.auth import update_session_auth_hash
 from django.core.exceptions import ValidationError
-from django.core import signing
 from django.contrib.auth.views import PasswordResetConfirmView, PasswordResetCompleteView, PasswordResetDoneView
 from django.db import transaction, IntegrityError, connection
 from django.db.models import Sum, Count, Q, Prefetch
@@ -19,12 +20,13 @@ from django.utils.dateparse import parse_date
 from django.views.decorators.http import require_POST
 from django.views.decorators.cache import never_cache
 from pathlib import Path
-from urllib.parse import urlencode
 from uuid import uuid4
+import re
 import mimetypes
 from .models import *
 from .forms import *
-from .services import activate_loan,allocate_payment,active_receiver,next_payment_amount,overdue_installments,send_overdue_reminder
+from .services import activate_loan,allocate_payment,next_payment_amount,overdue_installments,send_overdue_reminder,sync_loan_repayment_status
+from .repayment_math import build_installment_amounts, fifo_payment_allocations
 
 
 class UPAYPasswordResetConfirmView(PasswordResetConfirmView):
@@ -124,7 +126,7 @@ def customer_profile(request):
 
 
 def _collector_team_ids(user):
- """Own Collector ID plus members of the same groups for Supervisors."""
+ """Own Collector ID plus members of the same groups for legacy team-manager accounts."""
  ids = {user.pk}
  if user.role == 'COLLECTOR' and user.is_supervisor:
   group_ids = user.collector_groups.values_list('pk', flat=True)
@@ -132,18 +134,175 @@ def _collector_team_ids(user):
  return ids
 
 
+COLLECTOR_PERMISSION_LABELS = {
+ 'can_view_customers': 'View customers', 'can_add_customers': 'Add customers',
+ 'can_edit_customers': 'Edit customers', 'can_view_applications': 'View applications',
+ 'can_review_applications': 'Review applications', 'can_edit_applications': 'Edit applications',
+ 'can_approve_applications': 'Approve applications', 'can_reject_applications': 'Reject applications',
+ 'can_view_assigned_accounts': 'View assigned accounts', 'can_view_payments': 'View payments',
+ 'can_verify_payments': 'Verify payments', 'can_record_collections': 'Record collections',
+ 'can_view_reports': 'View reports', 'can_send_notifications': 'Send notifications',
+ 'can_modify_terms': 'Modify application and loan terms', 'can_activate_loans': 'Activate agreements',
+}
+
+
+def _collector_permission_state(collector):
+    """Read current expanded permissions from the append-only audit store.
+
+    Existing deployments have no committed initial migration, so this release
+    deliberately avoids changing the live schema. The latest permission audit
+    entry is the durable source for the expanded per-user permission map.
+    """
+    state = {key: False for key in COLLECTOR_PERMISSION_LABELS}
+    # Keep legacy access behavior for pre-existing accounts until Admin explicitly changes it.
+    for key in ('can_view_customers','can_view_assigned_accounts','can_view_payments','can_record_collections','can_view_reports','can_send_notifications'):
+        state[key] = True
+    legacy = CollectorLoanPermission.objects.filter(collector=collector).first()
+    if legacy:
+        for key in ('can_view_applications','can_review_applications','can_edit_applications',
+                    'can_approve_applications','can_reject_applications',
+                    'can_activate_loans','can_verify_payments'):
+            state[key] = bool(getattr(legacy, key))
+    # Editing loan terms is a privileged action and must be explicitly
+    # granted by Admin in the permission audit history. Legacy model defaults
+    # must never silently grant this capability.
+    state['can_modify_terms'] = False
+    latest = AuditLog.objects.filter(
+        entity='CollectorLoanPermission', entity_id=str(legacy.pk if legacy else '')
+    ).filter(action__in=['COLLECTOR_ACCESS_PERMISSIONS_UPDATED', 'SUPER_COLLECTOR_DELEGATED_PERMISSIONS_UPDATED']).order_by('-created_at','-pk').first()
+    if latest and isinstance(latest.details, dict):
+        for key in state:
+            if key == 'can_modify_terms':
+                continue
+            if key in latest.details:
+                state[key] = bool(latest.details[key])
+    # Only an Admin permission-save event may grant or revoke loan-term editing.
+    admin_permission_event = AuditLog.objects.filter(
+        entity='CollectorLoanPermission', entity_id=str(legacy.pk if legacy else ''),
+        action='COLLECTOR_ACCESS_PERMISSIONS_UPDATED',
+    ).order_by('-created_at', '-pk').first()
+    if admin_permission_event and isinstance(admin_permission_event.details, dict):
+        state['can_modify_terms'] = bool(admin_permission_event.details.get('can_modify_terms', False))
+    return state
+
+
+def _collector_can(user, permission):
+    if user.role != 'COLLECTOR':
+        return True
+    if not user.is_active:
+        return False
+    return bool(_collector_permission_state(user).get(permission, False))
+
+
+def _collector_loan_edit_scope_ids(user):
+    """Return loans this permission-granted Collector may edit."""
+    ids = {user.pk}
+    if user.role == 'COLLECTOR' and _collector_can(user, 'can_modify_terms'):
+        group_ids = user.collector_groups.values_list('pk', flat=True)
+        if group_ids.exists():
+            ids.update(User.objects.filter(
+                role='COLLECTOR', collector_groups__in=group_ids
+            ).values_list('pk', flat=True))
+    elif user.role == 'COLLECTOR' and user.is_supervisor:
+        # Backward compatibility for pre-existing team-manager accounts.
+        ids.update(_collector_team_ids(user))
+    return ids
+
+
+def _collector_permission_required(permission):
+    def decorator(view):
+        from functools import wraps
+        @wraps(view)
+        def wrapped(request, *args, **kwargs):
+            if request.user.role == 'COLLECTOR' and not _collector_can(request.user, permission):
+                return HttpResponseForbidden('Your Collector account is not authorized to perform this action.')
+            return view(request, *args, **kwargs)
+        return wrapped
+    return decorator
+
+
 def _collector_payment_queryset(user):
- """Payments received or recorded by this Collector or supervised group."""
+ """Payments recorded by this Collector or supervised group, plus legacy historical attribution records."""
  team_ids = _collector_team_ids(user)
  return Payment.objects.filter(Q(receiving_collector_id__in=team_ids) | Q(recorded_by_id__in=team_ids)).distinct()
 
+
+
+
+def _dashboard_financial_analytics(loan_queryset, payment_queryset):
+    """Return compact, role-scoped operational and financial dashboard metrics."""
+    today = timezone.localdate()
+    month_start = today.replace(day=1)
+    active_loans = loan_queryset.filter(status='ACTIVE')
+    completed_loans = loan_queryset.filter(status='COMPLETED')
+    verified = payment_queryset.filter(status='VERIFIED')
+    pending = payment_queryset.filter(status='PENDING')
+    month_verified = verified.filter(verified_at__date__gte=month_start, verified_at__date__lte=today)
+    today_verified = verified.filter(verified_at__date=today)
+    daily_rows = list(
+        verified.filter(verified_at__date__gte=today - timedelta(days=6), verified_at__date__lte=today)
+        .annotate(day=TruncDate('verified_at')).values('day')
+        .annotate(amount=Sum('amount'), count=Count('id')).order_by('day')
+    )
+    outstanding = sum((loan.balance for loan in active_loans), Decimal('0.00'))
+    overdue_rows = overdue_installments(active_loans)
+    return {
+        'analytics_active_loans': active_loans.count(),
+        'analytics_completed_loans': completed_loans.count(),
+        'analytics_pending_amount': pending.aggregate(v=Sum('amount'))['v'] or Decimal('0.00'),
+        'analytics_pending_count': pending.count(),
+        'analytics_today_collection': today_verified.aggregate(v=Sum('amount'))['v'] or Decimal('0.00'),
+        'analytics_month_collection': month_verified.aggregate(v=Sum('amount'))['v'] or Decimal('0.00'),
+        'analytics_outstanding': outstanding,
+        'analytics_daily_rows': daily_rows,
+        'analytics_overdue_count': len(overdue_rows),
+        'analytics_overdue_amount': sum((amount for _row, amount in overdue_rows), Decimal('0.00')),
+    }
 
 @login_required
 def dashboard(request):
  u=request.user;ctx={'user':u}
  if u.role=='CUSTOMER':
-  loans=Loan.objects.filter(customer=u);ctx.update(loans=loans,total_loan=loans.aggregate(v=Sum('principal'))['v'] or 0,paid=sum((l.paid_amount for l in loans),Decimal('0')),balance=sum((l.balance for l in loans),Decimal('0')),applications=LoanApplication.objects.filter(customer=u).order_by('-created_at')[:5],notifications=u.notifications.order_by('-created_at')[:5])
+  loans = Loan.objects.filter(customer=u).prefetch_related(
+   'installments__allocations__payment',
+   Prefetch('payments', queryset=Payment.objects.order_by('-created_at'), to_attr='customer_payment_history'),
+  ).order_by('-start_date', '-id')
+  customer_loan_cards = []
+  for loan in loans:
+   loan_rows = [row for row in loan.installments.filter(is_current=True) if row.scheduled_amount > 0]
+   next_installment = next((row for row in loan_rows if row.outstanding > 0), None)
+   latest_payment = loan.customer_payment_history[0] if loan.customer_payment_history else None
+   customer_loan_cards.append({
+    'loan_id': loan.pk,
+    'principal_amount': loan.principal,
+    'weekly_installment_amount': next_installment.scheduled_amount if next_installment else None,
+    'is_active': loan.status == 'ACTIVE' and loan.balance > 0,
+    'is_closed': loan.status == 'CLOSED',
+    'status_label': 'Closed' if loan.status == 'CLOSED' else ('Fully Repaid' if loan.balance <= 0 else loan.get_status_display()),
+    'is_weekly': loan.frequency == 'WEEKLY',
+    'latest_payment_status': latest_payment.get_status_display() if latest_payment else None,
+    'latest_payment_date': latest_payment.created_at if latest_payment else None,
+   })
+  ctx.update(
+   customer_loan_cards=customer_loan_cards,
+   applications=LoanApplication.objects.filter(customer=u).order_by('-created_at')[:5],
+   notifications=u.notifications.order_by('-created_at')[:5],
+  )
   return render(request,'customer/dashboard.html',ctx)
+ if u.role=='COLLECTOR' and u.is_supervisor:
+  team_ids = _collector_team_ids(u)
+  members = User.objects.filter(role='COLLECTOR', pk__in=team_ids).exclude(pk=u.pk)
+  ctx.update(
+   managed_collectors=members.count(),
+   active_collectors=members.filter(is_active=True).count(),
+   groups=u.collector_groups.all().order_by('name'),
+   recent_activity=AuditLog.objects.filter(entity='User', entity_id__in=[str(x) for x in members.values_list('pk', flat=True)]).select_related('actor')[:10],
+  )
+  ctx.update(_dashboard_financial_analytics(
+   Loan.objects.filter(assigned_collector_id__in=team_ids),
+   _collector_payment_queryset(u),
+  ))
+  return render(request, 'super_collector/dashboard.html', ctx)
  if u.role=='COLLECTOR':
   team_ids = _collector_team_ids(u)
   scoped_payments = _collector_payment_queryset(u)
@@ -151,171 +310,253 @@ def dashboard(request):
    Q(loans__assigned_collector_id__in=team_ids) | Q(loan_applications__assigned_collector_id__in=team_ids)
   ).values_list('pk', flat=True).distinct()
   permissions, _ = CollectorLoanPermission.objects.get_or_create(collector=u)
+  access = _collector_permission_state(u)
+  can_see_payments = access['can_view_payments']
   ctx.update(
-   customers=User.objects.filter(pk__in=customer_ids).count(),
-   loans=Loan.objects.filter(status='ACTIVE', assigned_collector_id__in=team_ids).count(),
-   today=scoped_payments.filter(status='VERIFIED', verified_at__date=timezone.localdate()).aggregate(v=Sum('amount'))['v'] or 0,
-   pending=scoped_payments.filter(status='PENDING').count(),
-   recent=scoped_payments.select_related('customer','loan').order_by('-created_at')[:8],
-   permissions=permissions, is_supervisor=u.is_supervisor,
+   customers=User.objects.filter(pk__in=customer_ids).count() if access['can_view_customers'] else 0,
+   loans=Loan.objects.filter(status='ACTIVE', assigned_collector_id__in=team_ids).count() if access['can_view_assigned_accounts'] else 0,
+   today=(scoped_payments.filter(status='VERIFIED', verified_at__date=timezone.localdate()).aggregate(v=Sum('amount'))['v'] or 0) if can_see_payments else 0,
+   pending=scoped_payments.filter(status='PENDING').count() if can_see_payments else 0,
+   recent=scoped_payments.select_related('customer','loan').order_by('-created_at')[:8] if can_see_payments else [],
+   permissions=access, is_supervisor=u.is_supervisor,
   )
+  if access['can_view_payments'] and access['can_view_assigned_accounts']:
+   ctx.update(_dashboard_financial_analytics(
+    Loan.objects.filter(assigned_collector_id__in=team_ids),
+    scoped_payments,
+   ))
   return render(request,'collector/dashboard.html',ctx)
- ctx.update(customers=User.objects.filter(role='CUSTOMER').count(),collectors=User.objects.filter(role='COLLECTOR').count(),loans=Loan.objects.filter(status='ACTIVE').count(),applications=LoanApplication.objects.count(),pending_apps=LoanApplication.objects.filter(status__in=['SUBMITTED','REVIEW','DOCS']).count(),collected=Payment.objects.filter(status='VERIFIED').aggregate(v=Sum('amount'))['v'] or 0,outstanding=sum((l.balance for l in Loan.objects.filter(status='ACTIVE')),Decimal('0')),recent=Payment.objects.order_by('-created_at')[:8],receiver=active_receiver())
+ all_loans = Loan.objects.all()
+ all_payments = Payment.objects.all()
+ ctx.update(
+  customers=User.objects.filter(role='CUSTOMER').count(),
+  collectors=User.objects.filter(role='COLLECTOR').count(),
+  loans=Loan.objects.filter(status='ACTIVE').count(),
+  applications=LoanApplication.objects.count(),
+  pending_apps=LoanApplication.objects.filter(status__in=['SUBMITTED','REVIEW','DOCS']).count(),
+  collected=Payment.objects.filter(status='VERIFIED').aggregate(v=Sum('amount'))['v'] or 0,
+  outstanding=sum((l.balance for l in Loan.objects.filter(status='ACTIVE')),Decimal('0')),
+  recent=Payment.objects.select_related('customer').order_by('-created_at')[:8],
+ )
+ ctx.update(_dashboard_financial_analytics(all_loans, all_payments))
  return render(request,'admin/dashboard.html',ctx)
 @role_required('CUSTOMER')
 def customer_loans(request):
- loans=Loan.objects.filter(customer=request.user).prefetch_related('installments','payments').order_by('-start_date','-id')
- loan_cards=[]
+ loans = Loan.objects.filter(customer=request.user).prefetch_related(
+  'installments__allocations__payment',
+  Prefetch('payments', queryset=Payment.objects.order_by('-created_at'), to_attr='customer_payment_history'),
+ ).order_by('-start_date', '-id')
+ loan_cards = []
  for loan in loans:
-  next_installment=next((item for item in loan.installments.all() if item.outstanding>0),None)
-  overdue = [(inst, amount) for inst, amount in overdue_installments(Loan.objects.filter(pk=loan.pk))]
-  loan_cards.append({'loan':loan,'next_installment':next_installment,'next_payment_amount':next_payment_amount(loan),'payments':loan.payments.order_by('-created_at')[:5],'overdue_items':overdue,'overdue_total':sum((amount for _inst, amount in overdue), Decimal('0.00'))})
- receiver=active_receiver()
- # Legacy approvals created before automatic sanction was enabled remain visible
- # so the customer is not left with an unexplained empty My Loans page.
+  rows = [row for row in loan.installments.filter(is_current=True) if row.scheduled_amount > 0]
+  next_installment = next((row for row in rows if row.outstanding > 0), None)
+  fully_repaid = loan.balance <= 0
+  effective_status = 'CLOSED' if loan.status == 'CLOSED' else ('COMPLETED' if fully_repaid else loan.status)
+  latest_payment = loan.customer_payment_history[0] if loan.customer_payment_history else None
+  loan_cards.append({
+   'loan_id': loan.pk,
+   'principal_amount': loan.principal,
+   'total_payable': loan.total_payable,
+   'paid_amount': loan.paid_amount,
+   'weekly_installment_amount': next_installment.scheduled_amount if next_installment else None,
+   'next_due_date': next_installment.due_date if next_installment else None,
+   'next_installment_status': next_installment.status if next_installment else ('Paid' if fully_repaid else 'No pending installment'),
+   'current_outstanding': loan.balance,
+   'is_active': loan.status == 'ACTIVE' and not fully_repaid,
+   'is_closed': loan.status == 'CLOSED',
+   'is_fully_repaid': fully_repaid,
+   'status_label': 'Closed' if loan.status == 'CLOSED' else ('Fully Repaid' if fully_repaid else loan.get_status_display()),
+   'is_weekly': loan.frequency == 'WEEKLY',
+   'frequency_label': 'Weekly' if loan.frequency == 'WEEKLY' else 'Monthly',
+   'latest_payment_status': latest_payment.get_status_display() if latest_payment else None,
+   'latest_payment_date': latest_payment.created_at if latest_payment else None,
+  })
  legacy_approved_applications = LoanApplication.objects.filter(
   customer=request.user, status='APPROVED'
  ).exclude(pk__in=Loan.objects.filter(application__isnull=False).values('application_id')).order_by('-approved_at')
- return render(request,'customer/loans.html',{
-  'loan_cards':loan_cards, 'receiver':receiver,
-  'legacy_approved_applications':legacy_approved_applications,
+ return render(request, 'customer/loans.html', {
+  'loan_cards': loan_cards,
+  'legacy_approved_applications': legacy_approved_applications,
+  'payment_checkout_enabled': getattr(settings, 'DUMMY_CHECKOUT_ENABLED', False),
  })
 
 @role_required('CUSTOMER')
-@transaction.atomic
 def customer_loan_payment(request, pk):
-    """Two-step customer UPI flow: create a signed intent, then submit after returning.
-
-    Opening a UPI app is not proof of settlement. The resulting Payment remains
-    PENDING until a Collector/Admin independently verifies receipt.
-    """
-    if request.method != 'POST':
+    """Collect an amount, ask the customer to confirm it, then create a test payment."""
+    if not getattr(settings, 'DUMMY_CHECKOUT_ENABLED', False):
+        messages.error(request, 'Online checkout is temporarily unavailable. Please contact support.')
         return redirect('customer_loans')
 
-    loan = get_object_or_404(Loan.objects.select_for_update(), pk=pk, customer=request.user)
+    loan = get_object_or_404(Loan, pk=pk, customer=request.user)
     if loan.status != 'ACTIVE' or loan.balance <= 0:
-        messages.error(request, 'This loan does not have an outstanding balance.')
+        messages.error(request, 'This loan has no outstanding balance.')
         return redirect('customer_loans')
 
-    # Step 2: customer has returned from the UPI app and submits the amount paid.
-    signed_intent = request.POST.get('intent_token', '').strip()
-    if signed_intent:
-        try:
-            intent = signing.loads(signed_intent, salt='upay.customer.upi.payment', max_age=1800)
-        except signing.BadSignature:
-            messages.error(request, 'This payment session has expired or is invalid. Please start again.')
-            return redirect('customer_loans')
+    if request.method == 'GET':
+        return render(request, 'customer/payment_amount.html', {
+            'loan': loan,
+            'outstanding_balance': loan.balance,
+            'checkout_token': uuid4().hex,
+        })
+    if request.method != 'POST':
+        return HttpResponseNotAllowed(['GET', 'POST'])
 
-        if intent.get('customer_id') != request.user.pk or intent.get('loan_id') != loan.pk:
-            return HttpResponseForbidden('Invalid payment session.')
-        try:
-            amount = Decimal(request.POST.get('amount_paid', '').strip()).quantize(Decimal('0.01'))
-        except Exception:
-            messages.error(request, 'Enter the amount you actually paid.')
-            return redirect('customer_loans')
-        if not amount.is_finite() or amount <= 0 or amount > loan.balance:
-            messages.error(request, f'Amount must be greater than ₹0 and not exceed ₹{loan.balance:.2f}.')
-            return redirect('customer_loans')
+    raw_token = (request.POST.get('checkout_token') or '').strip()
+    if not re.fullmatch(r'[a-f0-9]{32}', raw_token):
+        messages.error(request, 'Your payment session is invalid. Please try again.')
+        return redirect('customer_loan_payment', pk=loan.pk)
 
-        intent_marker = f"UPI_INTENT:{intent.get('intent_id')}"
-        if Payment.objects.filter(notes__contains=intent_marker).exists():
-            messages.info(request, 'This payment submission has already been received.')
-            return redirect('customer_loans')
+    try:
+        amount = Decimal((request.POST.get('amount') or '').strip()).quantize(Decimal('0.01'))
+    except Exception:
+        messages.error(request, 'Enter a valid payment amount.')
+        return redirect('customer_loan_payment', pk=loan.pk)
+    if not amount.is_finite() or amount <= 0:
+        messages.error(request, 'Payment amount must be greater than ₹0.00.')
+        return redirect('customer_loan_payment', pk=loan.pk)
+    if amount > loan.balance:
+        messages.error(request, 'Payment amount cannot exceed the current outstanding balance.')
+        return redirect('customer_loan_payment', pk=loan.pk)
 
-        reference = request.POST.get('reference', '').strip()[:120]
-        if reference and Payment.objects.filter(method='UPI', reference__iexact=reference).exists():
-            messages.error(request, 'This UPI transaction reference has already been submitted.')
-            return redirect('customer_loans')
+    marker = f'DUMMY_CHECKOUT_TOKEN:{raw_token}'
+    existing = Payment.objects.filter(notes__contains=marker).first()
+    if existing:
+        return redirect('dummy_checkout', pk=existing.pk)
 
-        receiver = get_object_or_404(User, pk=intent.get('collector_id'), role='COLLECTOR')
+    # First submission is only a review step. No payment row is created until
+    # the customer explicitly confirms the amount on the next screen.
+    if request.POST.get('confirm_payment') != 'yes':
+        return render(request, 'customer/payment_confirm.html', {
+            'loan': loan,
+            'amount': amount,
+            'outstanding_balance': loan.balance,
+            'checkout_token': raw_token,
+        })
+
+    with transaction.atomic():
+        locked_loan = get_object_or_404(
+            Loan.objects.select_for_update(), pk=pk, customer=request.user
+        )
+        if locked_loan.status != 'ACTIVE' or amount > locked_loan.balance:
+            messages.error(request, 'The loan balance changed. Review the payment amount again.')
+            return redirect('customer_loan_payment', pk=locked_loan.pk)
+        existing = Payment.objects.filter(notes__contains=marker).first()
+        if existing:
+            return redirect('dummy_checkout', pk=existing.pk)
         payment = Payment.objects.create(
-            loan=loan,
+            loan=locked_loan,
             customer=request.user,
-            receiving_collector=receiver,
-            receiving_upi_id=intent.get('upi_id', ''),
             amount=amount,
-            method='UPI',
-            reference=reference,
+            method='OTHER',
+            reference=f'DUMMY-{raw_token[:20].upper()}',
             status='PENDING',
-            notes=f"Customer-submitted UPI payment. Awaiting independent verification. {intent_marker}",
+            notes=(
+                'DUMMY CHECKOUT TEST ONLY. No gateway transaction was performed. '
+                'Awaiting authorized payment verification. ' + marker
+            ),
             recorded_by=request.user,
         )
         AuditLog.objects.create(
-            actor=request.user, action='CUSTOMER_PAYMENT_SUBMITTED', entity='Payment',
+            actor=request.user,
+            action='DUMMY_CHECKOUT_CREATED',
+            entity='Payment',
             entity_id=payment.pk,
-            details={'loan_id': loan.pk, 'amount': str(amount), 'receiving_collector_id': receiver.pk,
-                     'reference_provided': bool(reference)},
+            details={'loan_id': locked_loan.pk, 'amount': str(amount), 'mode': 'TEST_ONLY', 'customer_confirmed': True},
         )
-        Notification.objects.create(
-            user=request.user, title='Payment submitted',
-            message=f'Payment {payment.payment_id} for ₹{amount:.2f} is pending verification. Your loan balance will update after verification.',
-        )
-        if receiver.pk != request.user.pk:
-            Notification.objects.create(
-                user=receiver, title='UPI payment awaiting verification',
-                message=f'Payment {payment.payment_id} of ₹{amount:.2f} for loan LN{loan.pk:06d} was submitted by {request.user.get_full_name() or request.user.username}. Verify it after independently confirming receipt.'
+    return redirect('dummy_checkout', pk=payment.pk)
+
+
+@role_required('CUSTOMER')
+def dummy_checkout(request, pk):
+    """Test-only payment simulator; simulated success is deliberately pending."""
+    if not getattr(settings, 'DUMMY_CHECKOUT_ENABLED', False):
+        messages.error(request, 'Online checkout is temporarily unavailable.')
+        return redirect('customer_loans')
+    payment = get_object_or_404(
+        Payment.objects.select_related('loan'),
+        pk=pk, customer=request.user, method='OTHER',
+        notes__contains='DUMMY_CHECKOUT_TOKEN:',
+    )
+    result_marker = 'DUMMY_CHECKOUT_RESULT:'
+    result = None
+    for outcome in ('SIMULATED_SUCCESS', 'SIMULATED_PENDING', 'SIMULATED_FAILURE'):
+        if result_marker + outcome in payment.notes:
+            result = outcome
+            break
+
+    if request.method == 'POST':
+        if result:
+            messages.info(request, 'This test checkout has already been completed.')
+            return redirect('dummy_checkout_result', pk=payment.pk)
+        action = (request.POST.get('result') or '').strip().lower()
+        outcomes = {
+            'success': 'SIMULATED_SUCCESS',
+            'pending': 'SIMULATED_PENDING',
+            'failure': 'SIMULATED_FAILURE',
+        }
+        outcome = outcomes.get(action)
+        if not outcome:
+            messages.error(request, 'Choose a valid test checkout result.')
+            return redirect('dummy_checkout', pk=payment.pk)
+        with transaction.atomic():
+            locked_payment = get_object_or_404(
+                Payment.objects.select_for_update(), pk=pk, customer=request.user,
+                method='OTHER', notes__contains='DUMMY_CHECKOUT_TOKEN:',
             )
-        messages.success(request, 'Payment details submitted. Your payment will be reflected after verification.')
-        return redirect('customer_loans')
+            if result_marker in locked_payment.notes:
+                return redirect('dummy_checkout_result', pk=locked_payment.pk)
+            locked_payment.notes = (locked_payment.notes + '\n' + result_marker + outcome).strip()
+            update_fields = ['notes']
+            if outcome == 'SIMULATED_FAILURE':
+                locked_payment.status = 'REJECTED'
+                update_fields.append('status')
+            # Simulated success and pending stay PENDING. Only the existing
+            # authorized verification workflow can transition them to VERIFIED.
+            locked_payment.save(update_fields=update_fields)
+            AuditLog.objects.create(
+                actor=request.user,
+                action='DUMMY_CHECKOUT_' + outcome,
+                entity='Payment',
+                entity_id=locked_payment.pk,
+                details={'loan_id': locked_payment.loan_id, 'amount': str(locked_payment.amount),
+                         'payment_status': locked_payment.status, 'mode': 'TEST_ONLY'},
+            )
+            Notification.objects.create(
+                user=request.user,
+                title='Test payment result',
+                message=(
+                    f'Test payment {locked_payment.payment_id}: {outcome.replace("_", " ").title()}. '
+                    + ('The payment remains Pending Verification.' if outcome != 'SIMULATED_FAILURE'
+                       else 'The test payment failed and was not applied to your balance.')
+                ),
+            )
+        return redirect('dummy_checkout_result', pk=payment.pk)
 
-    # Step 1: validate the proposed amount and create a signed, short-lived intent.
-    try:
-        amount = Decimal(request.POST.get('amount', '').strip()).quantize(Decimal('0.01'))
-    except Exception:
-        messages.error(request, 'Enter a valid payment amount.')
-        return redirect('customer_loans')
-    if not amount.is_finite() or amount <= 0 or amount > loan.balance:
-        messages.error(request, f'Payment amount must be greater than ₹0 and not exceed the outstanding balance of ₹{loan.balance:.2f}.')
-        return redirect('customer_loans')
+    if request.method != 'GET':
+        return HttpResponseNotAllowed(['GET', 'POST'])
+    if result:
+        return redirect('dummy_checkout_result', pk=payment.pk)
+    return render(request, 'customer/dummy_checkout.html', {'payment': payment})
 
-    receiver_assignment = active_receiver()
-    if (not receiver_assignment or not receiver_assignment.collector.is_active
-            or not receiver_assignment.collector.upi_id or not receiver_assignment.collector.upi_approved):
-        messages.error(request, 'Online payment is currently unavailable. Please contact UPAY support.')
+
+@role_required('CUSTOMER')
+def dummy_checkout_result(request, pk):
+    if not getattr(settings, 'DUMMY_CHECKOUT_ENABLED', False):
+        messages.error(request, 'Online checkout is temporarily unavailable.')
         return redirect('customer_loans')
-
-    upi_id = receiver_assignment.upi_id_snapshot or receiver_assignment.collector.upi_id
-    payee_name = receiver_assignment.collector.get_full_name().strip() or receiver_assignment.collector.public_id or 'UPAY BICARES'
-    intent = {
-        'intent_id': uuid4().hex,
-        'customer_id': request.user.pk,
-        'loan_id': loan.pk,
-        'amount': str(amount),
-        'collector_id': receiver_assignment.collector_id,
-        'assignment_id': receiver_assignment.pk,
-        'upi_id': upi_id,
-        'payee_name': payee_name,
-    }
-    intent_token = signing.dumps(intent, salt='upay.customer.upi.payment')
-    # UPI intent parsers in some Android payment apps mishandle '+' as a
-    # literal plus instead of a space. Keep standard query escaping for special
-    # characters, but encode spaces explicitly as %20 for broader app support.
-    # Build diagnostic variants so we can isolate whether a bank app rejects
-    # an optional UPI parameter. These links are diagnostic only; they do not
-    # mark a payment as successful or alter the pending-verification workflow.
-    def make_upi_uri(params):
-        return 'upi://pay?' + urlencode(params).replace('+', '%20')
-
-    basic_upi_uri = make_upi_uri({'pa': upi_id, 'pn': payee_name})
-    amount_upi_uri = make_upi_uri({
-        'pa': upi_id, 'pn': payee_name, 'am': f'{amount:.2f}', 'cu': 'INR',
-    })
-    upi_uri = make_upi_uri({
-        'pa': upi_id,
-        'pn': payee_name,
-        'am': f'{amount:.2f}',
-        'cu': 'INR',
-        'tn': f'UPAY loan LN{loan.pk:06d} payment',
-    })
-    return render(request, 'customer/upi_payment.html', {
-        'loan': loan,
-        'amount': amount,
-        'receiver_name': payee_name,
-        'receiver_upi_id': upi_id,
-        'upi_uri': upi_uri,
-        'basic_upi_uri': basic_upi_uri,
-        'amount_upi_uri': amount_upi_uri,
-        'intent_token': intent_token,
+    payment = get_object_or_404(
+        Payment.objects.select_related('loan'),
+        pk=pk, customer=request.user, method='OTHER',
+        notes__contains='DUMMY_CHECKOUT_TOKEN:',
+    )
+    outcome = 'SIMULATED_PENDING'
+    for candidate in ('SIMULATED_SUCCESS', 'SIMULATED_PENDING', 'SIMULATED_FAILURE'):
+        if 'DUMMY_CHECKOUT_RESULT:' + candidate in payment.notes:
+            outcome = candidate
+            break
+    return render(request, 'customer/dummy_checkout_result.html', {
+        'payment': payment,
+        'outcome': outcome,
     })
 
 @role_required('CUSTOMER')
@@ -353,7 +594,19 @@ def apply_loan(request):
   'heading': 'Loan application',
   'subtitle': 'Review your details and provide the information required for your loan request.'
  })
+def _paginate_queryset(request, queryset, per_page=25, page_param='page'):
+    """Paginate a queryset while preserving active GET filters in navigation."""
+    from django.core.paginator import Paginator
+    from django.http import QueryDict
+    paginator = Paginator(queryset, per_page)
+    page_obj = paginator.get_page(request.GET.get(page_param))
+    query_params = request.GET.copy()
+    query_params.pop('page', None)
+    return page_obj, query_params.urlencode()
+
+
 @role_required('COLLECTOR','ADMIN')
+@_collector_permission_required('can_view_customers')
 def customers(request):
  qs = User.objects.filter(role='CUSTOMER').order_by('-date_joined')
  if request.user.role == 'COLLECTOR':
@@ -362,20 +615,69 @@ def customers(request):
    Q(loans__assigned_collector_id__in=team_ids) |
    Q(loan_applications__assigned_collector_id__in=team_ids)
   ).distinct()
- q = request.GET.get('q', '').strip()
+ q = request.GET.get('q', '').strip()[:120]
  if q:
-  qs = qs.filter(
+  customer_search = (
    Q(first_name__icontains=q) | Q(last_name__icontains=q) |
-   Q(email__icontains=q) | Q(public_id__icontains=q)
+   Q(email__icontains=q) | Q(public_id__icontains=q) |
+   Q(phone__icontains=q) | Q(loan_applications__applicant_phone__icontains=q)
   )
+  if q.isdigit():
+   customer_search |= Q(pk=int(q)) | Q(loans__id=int(q)) | Q(loan_applications__id=int(q))
+  qs = qs.filter(customer_search).distinct()
  qs = qs.order_by('-date_joined')
  if request.user.role == 'COLLECTOR':
   visible_loans = Loan.objects.filter(assigned_collector_id__in=_collector_team_ids(request.user)).order_by('-start_date')
  else:
   visible_loans = Loan.objects.all().order_by('-start_date')
  qs = qs.prefetch_related(Prefetch('loans', queryset=visible_loans, to_attr='statement_loans'))
- return render(request, 'collector/customers.html', {'customers': qs, 'q': q})
+ page_obj, querystring = _paginate_queryset(request, qs, 25)
+ return render(request, 'collector/customers.html', {
+  'customers': page_obj.object_list, 'page_obj': page_obj,
+  'pagination_query': querystring, 'q': q,
+ })
+
+
 @role_required('COLLECTOR','ADMIN')
+@_collector_permission_required('can_view_customers')
+def customer_detail(request, pk):
+ customer = get_object_or_404(User, pk=pk, role='CUSTOMER')
+ loans = Loan.objects.filter(customer=customer).prefetch_related(
+  'installments__allocations__payment'
+ ).order_by('-start_date','-id')
+ applications = LoanApplication.objects.filter(customer=customer).select_related(
+  'product','assigned_collector','approved_by'
+ ).order_by('-created_at')
+ if request.user.role == 'COLLECTOR':
+  team_ids = _collector_team_ids(request.user)
+  has_scoped_loan = loans.filter(assigned_collector_id__in=team_ids).exists()
+  has_scoped_application = applications.filter(assigned_collector_id__in=team_ids).exists()
+  if not (has_scoped_loan or has_scoped_application):
+   return HttpResponseForbidden('This customer is outside your assigned group.')
+  loans = loans.filter(assigned_collector_id__in=team_ids)
+  applications = applications.filter(
+   Q(assigned_collector_id__in=team_ids) |
+   Q(assigned_collector__isnull=True, customer__loans__assigned_collector_id__in=team_ids)
+  ).distinct()
+ loan_rows = []
+ for loan in loans:
+  fully_repaid = loan.balance <= 0
+  next_row = next((row for row in loan.installments.filter(is_current=True) if row.scheduled_amount > 0 and row.outstanding > 0), None)
+  loan_rows.append({
+   'loan': loan,
+   'effective_status': 'Closed' if loan.status == 'CLOSED' else ('Fully Repaid' if fully_repaid else loan.get_status_display()),
+   'next_due': next_row.due_date if next_row else None,
+   'next_amount': next_row.outstanding if next_row else None,
+  })
+ return render(request, 'collector/customer_detail.html', {
+  'customer': customer, 'loan_rows': loan_rows, 'applications': applications,
+  'loan_count': len(loan_rows),
+  'active_loan_count': sum(1 for row in loan_rows if row['loan'].status == 'ACTIVE' and row['loan'].balance > 0),
+  'total_outstanding': sum((row['loan'].balance for row in loan_rows), Decimal('0.00')),
+ })
+
+@role_required('COLLECTOR','ADMIN')
+@_collector_permission_required('can_record_collections')
 def cash_collection(request):
  """Record a cash collection against a customer loan; verification allocates it."""
  if request.method == 'POST':
@@ -410,6 +712,7 @@ def cash_collection(request):
 
 
 @role_required('COLLECTOR','ADMIN')
+@_collector_permission_required('can_record_collections')
 def record_payment(request):
  if request.method == 'POST':
   form = PaymentForm(request.POST, user=request.user)
@@ -428,17 +731,17 @@ def record_payment(request):
      payment.customer = loan.customer
      payment.recorded_by = request.user
      if payment.method == 'UPI':
-      receiver = active_receiver()
-      if not receiver or not receiver.collector.is_active or not receiver.collector.upi_approved or not (receiver.upi_id_snapshot or receiver.collector.upi_id):
-       form.add_error('method', 'UPI collection is unavailable because no approved receiving Collector is active.')
+      config_data = SystemConfiguration.get_solo().data or {}
+      merchant_upi_id = (config_data.get('merchant_upi_id') or '').strip()
+      if not config_data.get('allow_upi_payments', True) or not re.fullmatch(r'[A-Za-z0-9._-]{2,256}@[A-Za-z0-9.-]{2,64}', merchant_upi_id):
+       form.add_error('method', 'UPI collection is unavailable because the company Merchant UPI ID is not configured.')
       else:
-       payment.receiving_collector = receiver.collector
-       payment.receiving_upi_id = receiver.upi_id_snapshot or receiver.collector.upi_id
+       payment.receiving_collector = loan.assigned_collector or (request.user if request.user.role == 'COLLECTOR' else None)
+       payment.receiving_upi_id = merchant_upi_id
      else:
       # Cash/bank collections are attributed to the staff member who recorded them,
       # not to the currently selected UPI destination.
-      payment.receiving_collector = request.user if request.user.role == 'COLLECTOR' else None
-      payment.receiving_upi_id = ''
+       payment.receiving_upi_id = ''
      if not form.errors:
       payment.status = 'PENDING'
       payment.save()
@@ -454,7 +757,7 @@ def record_payment(request):
 def applications(request):
  permissions = None
  if request.user.role == 'COLLECTOR':
-  permissions, _ = CollectorLoanPermission.objects.get_or_create(collector=request.user)
+  permissions, _ = CollectorLoanPermission.objects.get_or_create(collector=request.user, defaults={'can_view_applications': False, 'can_review_applications': False, 'can_edit_applications': False, 'can_approve_applications': False, 'can_reject_applications': False, 'can_modify_terms': False, 'can_activate_loans': False, 'can_verify_payments': False})
   if not permissions.can_view_applications:
    return HttpResponseForbidden('Your account is not permitted to view loan applications.')
   team_ids = _collector_team_ids(request.user)
@@ -465,8 +768,32 @@ def applications(request):
  else:
   qs = LoanApplication.objects.all()
  qs = qs.select_related('customer','product','assigned_collector').order_by('-created_at')
+ q = request.GET.get('q', '').strip()[:120]
+ status_filter = request.GET.get('status', '').strip().upper()
+ frequency_filter = request.GET.get('frequency', '').strip().upper()
+ valid_statuses = {choice[0] for choice in LoanApplication.STATUS}
+ if q:
+  application_search = (
+   Q(applicant_name__icontains=q) | Q(applicant_phone__icontains=q) |
+   Q(customer__public_id__icontains=q) | Q(customer__email__icontains=q) |
+   Q(assigned_collector__first_name__icontains=q) |
+   Q(assigned_collector__last_name__icontains=q)
+  )
+  app_number = q.upper()[3:] if q.upper().startswith('APP') else q
+  if app_number.isdigit():
+   application_search |= Q(pk=int(app_number))
+  qs = qs.filter(application_search)
+ if status_filter in valid_statuses:
+  qs = qs.filter(status=status_filter)
+ if frequency_filter in ('WEEKLY','MONTHLY'):
+  qs = qs.filter(frequency=frequency_filter)
+ page_obj, querystring = _paginate_queryset(request, qs, 25)
  return render(request,'admin/applications.html',{
-  'applications':qs, 'is_collector':request.user.role == 'COLLECTOR', 'permissions':permissions,
+  'applications':page_obj.object_list, 'page_obj':page_obj,
+  'pagination_query':querystring, 'q':q, 'status_filter':status_filter,
+  'frequency_filter':frequency_filter,
+  'status_choices':LoanApplication.STATUS,
+  'is_collector':request.user.role == 'COLLECTOR', 'permissions':permissions,
  })
 
 
@@ -509,9 +836,19 @@ def application_detail(request, pk):
  if request.user.role == 'COLLECTOR':
   note_form.fields['note_type'].choices = [('ENQUIRY', 'Enquiry'), ('INTERNAL', 'Internal note')]
  collectors_qs = User.objects.filter(role='COLLECTOR', is_active=True).order_by('first_name','id') if request.user.role == 'ADMIN' else User.objects.none()
+ live_loan = Loan.objects.select_related('customer', 'assigned_collector').filter(application=application).first()
+ can_manage_live_loan = bool(live_loan and (
+  request.user.role == 'ADMIN' or
+  (request.user.role == 'COLLECTOR' and _collector_can(request.user, 'can_modify_terms')
+   and live_loan.assigned_collector_id in _collector_loan_edit_scope_ids(request.user))
+ ))
  return render(request, 'admin/application_detail.html', {
   'application': application, 'permissions': permissions, 'is_collector': request.user.role == 'COLLECTOR',
   'review_form': review_form, 'note_form': note_form, 'collectors': collectors_qs,
+  'can_modify_terms': request.user.role == 'ADMIN' or (request.user.role == 'COLLECTOR' and request.user.is_supervisor) or (request.user.role == 'COLLECTOR' and bool(permissions and permissions.can_edit_applications and permissions.can_modify_terms)),
+  'live_loan': live_loan, 'can_manage_live_loan': can_manage_live_loan,
+  'live_loan_next_installment': (next((row for row in live_loan.installments.filter(is_current=True, scheduled_amount__gt=0).order_by('due_date','number') if row.outstanding > 0), None) if live_loan else None),
+  'live_loan_form': LoanModificationForm(loan=live_loan) if can_manage_live_loan else None,
   'revisions': application.revisions.select_related('actor')[:20],
   'review_notes': application.review_notes.select_related('author')[:30],
  })
@@ -525,7 +862,7 @@ def application_edit_terms(request, pk):
  application = get_object_or_404(LoanApplication.objects.select_for_update(), pk=pk)
  permissions = _application_access(request, application)
  if isinstance(permissions, HttpResponseForbidden): return permissions
- if request.user.role == 'COLLECTOR' and not (permissions.can_edit_applications and permissions.can_modify_terms):
+ if request.user.role == 'COLLECTOR' and not request.user.is_supervisor and not (permissions.can_edit_applications and permissions.can_modify_terms):
   return HttpResponseForbidden('You are not permitted to edit application terms.')
  if application.status in ('APPROVED', 'ACTIVE', 'REJECTED') or application.activated_at:
   messages.error(request, 'Application terms are locked after approval, rejection or activation. Reopen through an authorized Admin workflow if a correction is required.')
@@ -543,8 +880,8 @@ def application_edit_terms(request, pk):
   application.save()
   after = _application_snapshot(application)
   ApplicationRevision.objects.create(application=application, actor=request.user, changed_fields=changed, snapshot={'before':before,'after':after})
-  AuditLog.objects.create(actor=request.user, action='APPLICATION_TERMS_UPDATED', entity='LoanApplication', entity_id=application.pk, details={'changed_fields':changed})
-  messages.success(request, "Proposed loan terms saved. The customer's original request remains unchanged.")
+  AuditLog.objects.create(actor=request.user, action='APPLICATION_TERMS_UPDATED', entity='LoanApplication', entity_id=application.pk, details={'changed_fields':changed, 'actor_role': request.user.role, 'is_supervisor': bool(request.user.role == 'COLLECTOR' and request.user.is_supervisor), 'scope': 'supervised_group' if request.user.role == 'COLLECTOR' and request.user.is_supervisor else 'admin_or_collector_permission'})
+  messages.success(request, "Proposed installment terms saved. The customer's original request remains unchanged.")
  else:
   for field, errors in form.errors.items():
    for error in errors: messages.error(request, f'{field}: {error}')
@@ -552,6 +889,7 @@ def application_edit_terms(request, pk):
 
 
 @role_required('ADMIN','COLLECTOR')
+@_collector_permission_required('can_review_applications')
 @transaction.atomic
 def application_add_note(request, pk):
  if request.method != 'POST': return redirect('application_detail', pk=pk)
@@ -617,6 +955,11 @@ def application_decision(request,pk):
  elif decision == 'request_documents':
   application.status = 'DOCS'; application.last_reviewed_by = request.user
  elif decision == 'approve':
+  # Require an authorized reviewer to set the complete installment plan before sanction.
+  if (application.proposed_installment_amount is None or application.proposed_first_due_date is None
+      or application.proposed_duration is None or not application.proposed_frequency):
+   messages.error(request, 'Set installment frequency, amount, duration and first due date in Proposed Terms before approving.')
+   return redirect('application_detail', pk=pk)
   # Approval and sanction are one atomic business action: create the loan
   # contract and immutable EMI schedule before exposing ACTIVE to the customer.
   application.status = 'APPROVED'
@@ -647,6 +990,10 @@ def application_decision(request,pk):
  elif decision == 'reject':
   application.status = 'REJECTED'; application.rejected_by = request.user; application.rejected_at = timezone.now()
  elif decision == 'activate':
+  if (application.proposed_installment_amount is None or application.proposed_first_due_date is None
+      or application.proposed_duration is None or not application.proposed_frequency):
+   messages.error(request, 'Set the complete installment plan before activation.')
+   return redirect('application_detail', pk=pk)
   if application.status != 'APPROVED':
    messages.error(request, 'Only an approved application can be activated.')
    return redirect('application_detail', pk=pk)
@@ -713,44 +1060,99 @@ def collectors(request):
    collector = User.objects.create_user(
     username=data['email'], email=data['email'], password=data['password'],
     first_name=first_name, last_name=last_name, role='COLLECTOR',
-    phone=data['phone'], upi_id=data['upi_id'], upi_approved=False,
-    is_supervisor=data['is_supervisor'], can_switch_receiver=data['can_switch_receiver'], is_active=data['is_active'],
+    phone=data['phone'],
+    is_supervisor=False, is_active=data['is_active'],
     must_change_password=True,
    )
    if data['group']:
     data['group'].members.add(collector)
-   CollectorLoanPermission.objects.get_or_create(collector=collector)
+   CollectorLoanPermission.objects.get_or_create(collector=collector, defaults={
+    'can_view_applications': False, 'can_review_applications': False, 'can_edit_applications': False,
+    'can_approve_applications': False, 'can_reject_applications': False, 'can_modify_terms': False,
+    'can_activate_loans': False, 'can_verify_payments': False,
+   })
+   AuditLog.objects.create(actor=request.user, action='COLLECTOR_ACCESS_PERMISSIONS_UPDATED',
+    entity='CollectorLoanPermission', entity_id=str(CollectorLoanPermission.objects.get(collector=collector).pk),
+    details={'collector_id': collector.pk, **{key: False for key in COLLECTOR_PERMISSION_LABELS}})
    AuditLog.objects.create(
     actor=request.user, action='COLLECTOR_CREATED', entity='User', entity_id=collector.pk,
     details={'public_id': collector.public_id, 'email': collector.email,
              'group_id': data['group'].pk if data['group'] else None,
-             'is_supervisor': collector.is_supervisor, 'is_active': collector.is_active,
-             'upi_approved': False},
+             'is_active': collector.is_active},
    )
-  messages.success(request, f'Collector created successfully. Collector ID: {collector.public_id}. UPI destination is awaiting Admin verification.')
+  messages.success(request, f'Collector account created successfully. Collector ID: {collector.public_id}.')
   return redirect('collectors')
  collectors_qs = User.objects.filter(role='COLLECTOR').prefetch_related('collector_groups').order_by('id')
  for collector in collectors_qs:
   CollectorLoanPermission.objects.get_or_create(collector=collector)
+  state = _collector_permission_state(collector)
+  collector.permission_items = [{'key': key, 'label': label, 'enabled': state[key]} for key, label in COLLECTOR_PERMISSION_LABELS.items()]
  return render(request, 'admin/collectors.html', {
   'collectors': collectors_qs, 'collector_form': form,
   'groups': CollectorGroup.objects.all().order_by('name'),
+  'permission_labels': COLLECTOR_PERMISSION_LABELS,
+  'permission_states': {c.pk: _collector_permission_state(c) for c in collectors_qs},
  })
 
-@role_required('ADMIN')
-def collector_upi_approval(request, pk):
+@role_required('COLLECTOR')
+def super_collector_management(request):
+ if not request.user.is_supervisor:
+  return HttpResponseForbidden('Team management access is required.')
+ groups = request.user.collector_groups.all().prefetch_related('members').order_by('name')
+ if request.method == 'POST':
+  action = request.POST.get('action', '').strip()
+  group = get_object_or_404(groups, pk=request.POST.get('group_id'))
+  collector = get_object_or_404(User, pk=request.POST.get('collector_id'), role='COLLECTOR')
+  if collector.pk == request.user.pk or collector.is_supervisor:
+   return HttpResponseForbidden('Team managers cannot manage their own account or another team manager account.')
+  if action == 'add_member':
+   group.members.add(collector)
+   AuditLog.objects.create(actor=request.user, action='SUPER_COLLECTOR_MEMBER_ADDED', entity='User', entity_id=collector.pk, details={'group_id': group.pk, 'group_name': group.name})
+   messages.success(request, f'{collector.public_id} added to {group.name}.')
+  elif action == 'remove_member':
+   if not group.members.filter(pk=collector.pk).exists():
+    return HttpResponseForbidden('This Collector is not in your managed group.')
+   group.members.remove(collector)
+   AuditLog.objects.create(actor=request.user, action='SUPER_COLLECTOR_MEMBER_REMOVED', entity='User', entity_id=collector.pk, details={'group_id': group.pk, 'group_name': group.name})
+   messages.success(request, f'{collector.public_id} removed from {group.name}.')
+  else:
+   return HttpResponseForbidden('Invalid group management action.')
+  return redirect('super_collector_management')
+ managed_ids = _collector_team_ids(request.user) - {request.user.pk}
+ collectors_qs = User.objects.filter(role='COLLECTOR', pk__in=managed_ids).prefetch_related('collector_groups').order_by('first_name','last_name','id')
+ for collector in collectors_qs:
+  state = _collector_permission_state(collector)
+  collector.permission_items = [{'key': key, 'label': label, 'enabled': state[key]} for key, label in COLLECTOR_PERMISSION_LABELS.items()]
+ activity = AuditLog.objects.filter(entity='User', entity_id__in=[str(x) for x in managed_ids]).select_related('actor')[:30]
+ available_collectors = User.objects.filter(role='COLLECTOR', is_supervisor=False, is_active=True).exclude(pk=request.user.pk).order_by('first_name','last_name')
+ return render(request, 'super_collector/management.html', {
+  'groups': groups, 'collectors': collectors_qs, 'available_collectors': available_collectors,
+  'activity': activity,
+ })
+
+
+@role_required('COLLECTOR')
+def super_collector_member_status(request, pk):
+ if not request.user.is_supervisor:
+  return HttpResponseForbidden('Team management access is required.')
  if request.method != 'POST':
-  return HttpResponseForbidden('POST required.')
- collector = get_object_or_404(User, pk=pk, role='COLLECTOR')
- approve = request.POST.get('approved') == 'yes'
- if approve and not collector.upi_id:
-  messages.error(request, 'Add a valid UPI ID before approving this destination.')
-  return redirect('collectors')
- collector.upi_approved = approve
- collector.save(update_fields=['upi_approved'])
- AuditLog.objects.create(actor=request.user, action='COLLECTOR_UPI_APPROVAL_CHANGED', entity='User', entity_id=collector.pk, details={'upi_id': collector.upi_id, 'approved': approve})
- messages.success(request, f'UPI destination for {collector.public_id} was ' + ('approved.' if approve else 'marked unapproved.'))
- return redirect('collectors')
+  return HttpResponseNotAllowed(['POST'])
+ collector = get_object_or_404(User, pk=pk, role='COLLECTOR', is_supervisor=False)
+ if collector.pk not in (_collector_team_ids(request.user) - {request.user.pk}):
+  return HttpResponseForbidden('This Collector is outside your managed groups.')
+ activate = request.POST.get('active') == 'yes'
+ collector.is_active = activate
+ collector.save(update_fields=['is_active'])
+ AuditLog.objects.create(actor=request.user, action='SUPER_COLLECTOR_ACCOUNT_STATUS_CHANGED', entity='User', entity_id=collector.pk, details={'is_active': activate})
+ messages.success(request, f'{collector.public_id} account ' + ('activated.' if activate else 'deactivated.'))
+ return redirect('super_collector_management')
+
+
+@role_required('ADMIN')
+def super_collector_member_permissions(request, pk):
+    # Compatibility endpoint: all permission changes are now Admin-controlled.
+    return collector_permissions(request, pk)
+
 
 @role_required('ADMIN')
 def collector_account_status(request, pk):
@@ -758,11 +1160,6 @@ def collector_account_status(request, pk):
   return HttpResponseForbidden('POST required.')
  collector = get_object_or_404(User, pk=pk, role='COLLECTOR')
  activate = request.POST.get('active') == 'yes'
- if not activate:
-  current = active_receiver()
-  if current and current.collector_id == collector.pk:
-   messages.error(request, 'This Collector is the active receiving Collector. Change the receiving Collector before deactivating this account.')
-   return redirect('collectors')
  collector.is_active = activate
  collector.save(update_fields=['is_active'])
  AuditLog.objects.create(actor=request.user, action='COLLECTOR_ACCOUNT_STATUS_CHANGED', entity='User', entity_id=collector.pk, details={'is_active': activate})
@@ -773,108 +1170,45 @@ def collector_permissions(request, pk):
  if request.method != 'POST':
   return HttpResponseNotAllowed(['POST'])
  collector = get_object_or_404(User, pk=pk, role='COLLECTOR')
- permissions, _ = CollectorLoanPermission.objects.get_or_create(collector=collector)
- if request.method == 'POST':
-  fields = ['can_view_applications','can_review_applications','can_edit_applications','can_approve_applications','can_reject_applications','can_modify_terms','can_activate_loans','can_verify_payments']
-  for field in fields:
-   setattr(permissions, field, request.POST.get(field) == 'on')
-  permissions.updated_by = request.user
-  permissions.save()
-  AuditLog.objects.create(actor=request.user, action='COLLECTOR_LOAN_PERMISSIONS_UPDATED', entity='CollectorLoanPermission', entity_id=permissions.pk, details={field:getattr(permissions,field) for field in fields})
-  messages.success(request, f'Loan permissions updated for {collector.get_full_name() or collector.username}.')
+ permissions, _ = CollectorLoanPermission.objects.get_or_create(collector=collector, defaults={
+  'can_view_applications': False, 'can_review_applications': False, 'can_edit_applications': False,
+  'can_approve_applications': False, 'can_reject_applications': False, 'can_modify_terms': False,
+  'can_activate_loans': False, 'can_verify_payments': False,
+ })
+ fields = list(COLLECTOR_PERMISSION_LABELS)
+ state = {field: request.POST.get(field) == 'on' for field in fields}
+ for field in ('can_view_applications','can_review_applications','can_edit_applications',
+               'can_approve_applications','can_reject_applications','can_modify_terms',
+               'can_activate_loans','can_verify_payments'):
+  setattr(permissions, field, state[field])
+ permissions.updated_by = request.user
+ permissions.save()
+ AuditLog.objects.create(actor=request.user, action='COLLECTOR_ACCESS_PERMISSIONS_UPDATED',
+  entity='CollectorLoanPermission', entity_id=permissions.pk,
+  details={'collector_id': collector.pk, 'collector_public_id': collector.public_id, **state})
+ messages.success(request, f'Permissions updated for {collector.get_full_name() or collector.username}.')
  return redirect('collectors')
 
 @role_required('ADMIN')
-def collector_receiver_permission(request, pk):
-    if request.method != 'POST':
-        return HttpResponseForbidden('POST required.')
-    collector = get_object_or_404(User, pk=pk, role='COLLECTOR')
-    is_supervisor = request.POST.get('is_supervisor') == 'on'
-    allow = request.POST.get('can_switch_receiver') == 'on'
-    if allow and not is_supervisor:
-        messages.error(request, 'Receiver-switch permission requires Supervising Collector privileges.')
-    else:
-        collector.is_supervisor = is_supervisor
-        collector.can_switch_receiver = allow
-        collector.save(update_fields=['is_supervisor', 'can_switch_receiver'])
-        AuditLog.objects.create(
-            actor=request.user,
-            action='COLLECTOR_SUPERVISOR_PERMISSIONS_CHANGED',
-            entity='User',
-            entity_id=collector.pk,
-            details={'is_supervisor': collector.is_supervisor, 'can_switch_receiver': allow},
-        )
-        messages.success(request, f'Supervising Collector permissions updated for {collector.public_id}.')
-    return redirect('collectors')
-
-
-@role_required('ADMIN','COLLECTOR')
-def active_collector(request):
-    is_admin = request.user.role == 'ADMIN'
-    may_switch = is_admin or (request.user.role == 'COLLECTOR' and request.user.is_supervisor and request.user.can_switch_receiver)
-    if not may_switch:
-        return HttpResponseForbidden('Only Admin or an authorized Supervising Collector can change the receiving Collector.')
-
-    if request.method == 'POST':
-        selected = get_object_or_404(
-            User,
-            pk=request.POST.get('collector'),
-            role='COLLECTOR',
-            is_active=True,
-            upi_approved=True,
-        )
-        if not selected.upi_id.strip():
-            messages.error(request, 'The selected Collector does not have an approved UPI destination.')
-            return redirect('active_collector')
-
-        try:
-            with transaction.atomic():
-                active_rows = list(
-                    ActiveCollectorAssignment.objects.select_for_update()
-                    .filter(ended_at__isnull=True).order_by('id')
-                )
-                previous_ids = [row.collector_id for row in active_rows]
-                if len(active_rows) == 1 and active_rows[0].collector_id == selected.pk:
-                    messages.info(request, 'This Collector is already the active receiving Collector.')
-                    return redirect('active_collector')
-
-                changed_at = timezone.now()
-                ActiveCollectorAssignment.objects.filter(ended_at__isnull=True).update(ended_at=changed_at)
-                assignment = ActiveCollectorAssignment.objects.create(
-                    collector=selected,
-                    upi_id_snapshot=selected.upi_id,
-                    changed_by=request.user,
-                    note=(request.POST.get('note') or '').strip()[:250],
-                )
-                AuditLog.objects.create(
-                    actor=request.user,
-                    action='ACTIVE_COLLECTOR_CHANGED',
-                    entity='ActiveCollectorAssignment',
-                    entity_id=assignment.pk,
-                    details={
-                        'previous_collector_ids': previous_ids,
-                        'new_collector_id': selected.pk,
-                        'new_public_id': selected.public_id,
-                        'upi_id_snapshot': selected.upi_id,
-                    },
-                )
-            messages.success(request, f'{selected.public_id} is now the active receiving Collector.')
-        except IntegrityError:
-            messages.error(request, 'Another receiving Collector was activated concurrently. Refresh and try again.')
-        return redirect('active_collector')
-
-    current = active_receiver()
-    eligible_collectors = User.objects.filter(
-        role='COLLECTOR', is_active=True, upi_approved=True
-    ).exclude(upi_id='').order_by('first_name', 'last_name', 'public_id')
-    history = ActiveCollectorAssignment.objects.select_related('collector', 'changed_by').order_by('-started_at')[:50]
-    return render(request, 'admin/active_collector.html', {
-        'current': current,
-        'collectors': eligible_collectors,
-        'history': history,
-        'can_switch_receiver': may_switch,
+def payment_audit(request, pk):
+    """Admin-only immutable event timeline for one payment transaction."""
+    payment = get_object_or_404(
+        Payment.objects.select_related('customer', 'loan', 'recorded_by', 'verified_by')
+        .prefetch_related('allocations__installment'), pk=pk
+    )
+    events = AuditLog.objects.filter(entity='Payment', entity_id=str(payment.pk)).select_related('actor').order_by('created_at', 'pk')
+    allocated_total = payment.allocations.aggregate(total=Sum('amount'))['total'] or Decimal('0.00')
+    return render(request, 'admin/payment_audit.html', {
+        'payment': payment,
+        'events': events,
+        'allocations': payment.allocations.select_related('installment').order_by('installment__number'),
+        'allocated_total': allocated_total,
+        'unallocated_amount': max(Decimal('0.00'), payment.amount - allocated_total),
     })
+
+
 @role_required('ADMIN','COLLECTOR')
+@_collector_permission_required('can_view_payments')
 def payments(request):
  if request.user.role == 'ADMIN':
   qs = Payment.objects.all()
@@ -883,8 +1217,90 @@ def payments(request):
   permissions, _ = CollectorLoanPermission.objects.get_or_create(collector=request.user)
   qs = _collector_payment_queryset(request.user)
   can_verify = permissions.can_verify_payments
- qs = qs.select_related('customer','loan','receiving_collector','recorded_by','verified_by').order_by('-created_at')
- return render(request,'admin/payments.html',{'payments':qs,'can_verify_payments':can_verify,'is_collector':request.user.role == 'COLLECTOR'})
+
+ q = request.GET.get('q', '').strip()[:120]
+ status_filter = request.GET.get('status', '').strip().upper()
+ method_filter = request.GET.get('method', '').strip().upper()
+ date_from = parse_date(request.GET.get('date_from', ''))
+ date_to = parse_date(request.GET.get('date_to', ''))
+ if q:
+  search_filter = (
+   Q(customer__first_name__icontains=q) | Q(customer__last_name__icontains=q) |
+   Q(customer__email__icontains=q) | Q(customer__public_id__icontains=q) |
+   Q(reference__icontains=q)
+  )
+  if q.upper().startswith('LN') and q[2:].isdigit():
+   search_filter |= Q(loan_id=int(q[2:]))
+  if q.upper().startswith('PAY') and q[3:].isdigit():
+   search_filter |= Q(pk=int(q[3:]))
+  elif q.isdigit():
+   search_filter |= Q(pk=int(q))
+  qs = qs.filter(search_filter)
+ if status_filter in {choice[0] for choice in Payment.STATUS}:
+  qs = qs.filter(status=status_filter)
+ if method_filter in {'CASH','UPI','BANK','OTHER'}:
+  qs = qs.filter(method=method_filter)
+ if date_from:
+  qs = qs.filter(created_at__date__gte=date_from)
+ if date_to:
+  qs = qs.filter(created_at__date__lte=date_to)
+ qs = qs.select_related('customer','loan','receiving_collector','recorded_by','verified_by').order_by('-created_at','-pk')
+ can_adjust_amount = request.user.role == 'ADMIN' or (request.user.role == 'COLLECTOR' and request.user.is_supervisor and can_verify)
+ page_obj, querystring = _paginate_queryset(request, qs, 30)
+ return render(request,'admin/payments.html',{
+  'payments':page_obj.object_list, 'page_obj':page_obj, 'pagination_query':querystring,
+  'q':q, 'status_filter':status_filter, 'method_filter':method_filter,
+  'date_from':request.GET.get('date_from',''), 'date_to':request.GET.get('date_to',''),
+  'status_choices':Payment.STATUS,
+  'can_verify_payments':can_verify,'can_adjust_payment_amount':can_adjust_amount,
+  'is_collector':request.user.role == 'COLLECTOR',
+})
+
+
+
+@role_required('ADMIN','COLLECTOR')
+@transaction.atomic
+def change_payment_amount(request, pk):
+    if request.method != 'POST':
+        return HttpResponseNotAllowed(['POST'])
+    if request.user.role == 'ADMIN':
+        allowed = True
+        payment_qs = Payment.objects.select_for_update().select_related('loan')
+    else:
+        permissions, _ = CollectorLoanPermission.objects.get_or_create(collector=request.user)
+        allowed = bool(request.user.is_supervisor and permissions.can_verify_payments)
+        payment_qs = Payment.objects.select_for_update().select_related('loan').filter(pk__in=_collector_payment_queryset(request.user).values('pk'))
+    if not allowed:
+        return HttpResponseForbidden('Only Admin or an authorized Supervisor can correct a payment amount.')
+    payment = get_object_or_404(payment_qs, pk=pk)
+    if payment.status != 'PENDING':
+        messages.error(request, 'Only Verification Pending payments can have their amount corrected.')
+        return redirect('payments')
+    reason = (request.POST.get('reason') or '').strip()
+    if len(reason) < 5:
+        messages.error(request, 'Enter a correction reason of at least 5 characters.')
+        return redirect('payments')
+    try:
+        new_amount = Decimal(request.POST.get('new_amount', '').strip()).quantize(Decimal('0.01'))
+    except Exception:
+        messages.error(request, 'Enter a valid corrected amount.')
+        return redirect('payments')
+    if not new_amount.is_finite() or new_amount <= 0 or new_amount > payment.loan.balance:
+        messages.error(request, f'Corrected amount must be greater than ₹0 and not exceed current outstanding balance ₹{payment.loan.balance:.2f}.')
+        return redirect('payments')
+    old_amount = payment.amount
+    if new_amount == old_amount:
+        messages.info(request, 'The corrected amount is the same as the existing amount; no change was made.')
+        return redirect('payments')
+    Payment.objects.filter(pk=payment.pk, status='PENDING').update(amount=new_amount)
+    AuditLog.objects.create(actor=request.user, action='PAYMENT_AMOUNT_CORRECTED', entity='Payment', entity_id=payment.pk,
+        details={'payment_id': payment.payment_id, 'old_amount': str(old_amount), 'new_amount': str(new_amount), 'reason': reason,
+                 'loan_id': payment.loan_id, 'customer_id': payment.customer_id, 'status': 'PENDING',
+                 'actor_role': request.user.role, 'corrected_at': timezone.now().isoformat()})
+    Notification.objects.create(user=payment.customer, title='Payment amount corrected',
+        message=f'Payment {payment.payment_id} amount was corrected from ₹{old_amount:.2f} to ₹{new_amount:.2f}. Reason: {reason}')
+    messages.success(request, f'Payment {payment.payment_id} amount corrected and audit logged.')
+    return redirect('payments')
 
 
 @role_required('ADMIN','COLLECTOR')
@@ -932,10 +1348,13 @@ def verify_payment(request, pk):
   messages.error(request, 'Choose a valid payment decision.')
   return redirect('payments')
  AuditLog.objects.create(actor=request.user, action=f'PAYMENT_{payment.status}', entity='Payment', entity_id=payment.pk,
-                         details={'amount': str(payment.amount), 'loan_id': loan.pk, 'reason': note if decision == 'reject' else '', 'verified_by_role':request.user.role})
- if payment.status == 'VERIFIED' and loan.balance <= 0:
-  loan.status = 'COMPLETED'
-  loan.save(update_fields=['status'])
+                         details={'payment_id': payment.payment_id, 'previous_status': 'PENDING', 'new_status': payment.status,
+                                  'amount': str(payment.amount), 'loan_id': loan.pk, 'customer_id': payment.customer_id,
+                                  'reason': note if decision == 'reject' else '', 'verified_by_role': request.user.role,
+                                  'verified_at': payment.verified_at.isoformat() if payment.verified_at else '',
+                                  'allocation_total': str(payment.allocations.aggregate(v=Sum('amount'))['v'] or Decimal('0.00'))})
+ if payment.status == 'VERIFIED':
+  sync_loan_repayment_status(loan)
  Notification.objects.create(user=payment.customer, title='Payment ' + payment.get_status_display(),
                              message=f'Payment {payment.payment_id} for ₹{payment.amount:.2f} was {payment.get_status_display().lower()}.' + (f' Reason: {note}' if decision == 'reject' else ''))
  for recipient_id in {payment.recorded_by_id, payment.receiving_collector_id}:
@@ -949,28 +1368,240 @@ def verify_payment(request, pk):
 
 
 @login_required
+
+
+@role_required('ADMIN','COLLECTOR')
+@transaction.atomic
+def modify_active_loan(request, pk):
+    """Change contract terms while preserving all allocated payment/installment history."""
+    return_to_application = request.POST.get('return_to') == 'application_detail'
+    def return_after_edit():
+        if return_to_application:
+            linked = Loan.objects.filter(pk=pk).values_list('application_id', flat=True).first()
+            if linked:
+                return redirect('application_detail', pk=linked)
+        return redirect('loan_statement', pk=pk)
+    if request.method != 'POST':
+        return return_after_edit()
+    loan = get_object_or_404(Loan.objects.select_for_update().select_related('customer','assigned_collector'), pk=pk)
+    if request.user.role == 'COLLECTOR':
+        if not _collector_can(request.user, 'can_modify_terms'):
+            return HttpResponseForbidden('Admin has not granted you permission to modify loan terms.')
+        # Admin-granted permission applies to the Collector's own accounts and
+        # any Collector accounts sharing one of their assigned groups.
+        allowed_ids = _collector_loan_edit_scope_ids(request.user)
+        if loan.assigned_collector_id not in allowed_ids:
+            return HttpResponseForbidden('This loan is outside your assigned accounts.')
+    form = LoanModificationForm(request.POST, loan=loan)
+    if not form.is_valid():
+        for field, errors in form.errors.items():
+            for error in errors:
+                messages.error(request, f'{field}: {error}')
+        return return_after_edit()
+
+    data = form.cleaned_data
+    old_version = loan.current_schedule_version
+    new_version = old_version + 1
+    old_rows = list(Installment.objects.select_for_update().filter(
+        loan=loan, is_current=True
+    ).prefetch_related('allocations__payment').order_by('due_date', 'number'))
+    before_schedule = [{
+        'installment_id': row.pk, 'number': row.number, 'due_date': str(row.due_date),
+        'scheduled_amount': str(row.scheduled_amount),
+        'paid': str(row.paid), 'outstanding': str(row.outstanding),
+        'allocations': [{
+            'payment_id': a.payment_id, 'amount': str(a.amount)
+        } for a in row.allocations.all()]
+    } for row in old_rows]
+
+    verified_payments = list(loan.payments.select_for_update().filter(
+        status='VERIFIED'
+    ).order_by('created_at', 'pk'))
+    verified_total = sum((payment.amount for payment in verified_payments), Decimal('0.00'))
+    if data['total_payable'] < verified_total:
+        messages.error(request, 'Revised total payable cannot be lower than the total verified payments received.')
+        return return_after_edit()
+
+    # Retire, never delete, the previous schedule. Its installment and allocation
+    # rows remain available for audit and historical statements.
+    Installment.objects.filter(loan=loan, is_current=True).update(is_current=False)
+
+    interval = 7 if data['frequency'] == 'WEEKLY' else 30
+    cursor = form.first_due_date or (data['start_date'] + timedelta(days=interval))
+    schedule_amounts = build_installment_amounts(data['total_payable'], data['duration'])
+    new_rows = []
+    for index, amount in enumerate(schedule_amounts):
+        row = Installment.objects.create(
+            loan=loan, number=index + 1, schedule_version=new_version,
+            is_current=True, due_date=cursor, scheduled_amount=amount,
+            principal_component=Decimal('0.00'), interest_component=Decimal('0.00')
+        )
+        new_rows.append(row)
+        cursor += timedelta(days=interval)
+
+    # Reapply verified transactions in chronological FIFO order. A transaction
+    # can cover multiple installments; transaction records remain unchanged.
+    fifo_rows, payment_remaining = fifo_payment_allocations(
+        [(payment.pk, payment.amount) for payment in verified_payments],
+        [(row.pk, row.number, row.scheduled_amount) for row in new_rows]
+    )
+    payment_by_id = {payment.pk: payment for payment in verified_payments}
+    row_by_id = {row.pk: row for row in new_rows}
+    allocation_audit = []
+    for payment_id, installment_id, installment_number, applied in fifo_rows:
+        PaymentAllocation.objects.create(
+            payment=payment_by_id[payment_id],
+            installment=row_by_id[installment_id],
+            amount=applied
+        )
+        allocation_audit.append({
+            'payment_id': payment_id, 'installment_number': installment_number,
+            'installment_id': installment_id, 'amount': str(applied)
+        })
+
+    before = {
+        'principal': str(loan.principal), 'total_interest': str(loan.total_interest),
+        'total_payable': str(loan.total_payable), 'annual_rate': str(loan.annual_rate),
+        'interest_method': loan.interest_method, 'start_date': str(loan.start_date),
+        'duration': loan.duration, 'frequency': loan.frequency,
+        'schedule_version': old_version, 'schedule': before_schedule,
+    }
+    revised_status = loan.status
+    if data['total_payable'] > verified_total and loan.status in ('COMPLETED', 'CLOSED'):
+        revised_status = 'ACTIVE'
+    elif data['total_payable'] <= verified_total:
+        revised_status = 'COMPLETED'
+    Loan.objects.filter(pk=loan.pk).update(
+        principal=data['principal'], total_interest=data['total_interest'],
+        total_payable=data['total_payable'],
+        interest_method=data['interest_method'], start_date=data['start_date'],
+        duration=data['duration'], frequency=data['frequency'],
+        current_schedule_version=new_version, status=revised_status
+    )
+    loan.refresh_from_db()
+    after_schedule = [{
+        'installment_id': row.pk, 'number': row.number, 'due_date': str(row.due_date),
+        'scheduled_amount': str(row.scheduled_amount), 'paid': str(row.paid),
+        'outstanding': str(row.outstanding)
+    } for row in new_rows]
+    if loan.application_id:
+        next_live = next((row for row in new_rows if row.outstanding > 0), None)
+        LoanApplication.objects.filter(pk=loan.application_id).update(
+            proposed_amount=loan.principal, proposed_duration=loan.duration,
+            proposed_frequency=loan.frequency,
+            proposed_installment_amount=(next_live.scheduled_amount if next_live else data['installment_amount']),
+        )
+    after = {
+        'principal': str(loan.principal), 'total_interest': str(loan.total_interest),
+        'total_payable': str(loan.total_payable), 'annual_rate': str(loan.annual_rate),
+        'interest_method': loan.interest_method, 'start_date': str(loan.start_date),
+        'duration': loan.duration, 'frequency': loan.frequency,
+        'schedule_version': new_version, 'schedule': after_schedule,
+    }
+    AuditLog.objects.create(
+        actor=request.user, action='ACTIVE_LOAN_TERMS_MODIFIED',
+        entity='Loan', entity_id=loan.pk,
+        details={
+            'before': before, 'after': after, 'payment_reallocations': allocation_audit,
+            'verified_payment_total': str(verified_total),
+            'unallocated_payment_credit': {
+                str(payment_id): str(amount) for payment_id, amount in payment_remaining.items() if amount > 0
+            },
+            'old_schedule_retained': True, 'payment_transactions_unchanged': True,
+            'actor_role': request.user.role, 'application_id': loan.application_id,
+            'scope': ('assigned_groups' if request.user.role == 'COLLECTOR' and request.user.is_supervisor else 'assigned_collector' if request.user.role == 'COLLECTOR' else 'admin'),
+        }
+    )
+    Notification.objects.create(
+        user=loan.customer, title='Loan repayment plan updated',
+        message=f'Your loan LN{loan.pk:06d} repayment terms have been updated. Previous payment transactions remain unchanged and verified payments have been reallocated to schedule version {new_version}.'
+    )
+    messages.success(request, f'Loan terms updated. New schedule version {new_version} created; previous schedule and payment transaction history retained.')
+    return return_after_edit()
+
+
+@role_required('ADMIN','COLLECTOR')
+@transaction.atomic
+@require_POST
+def close_active_loan(request, pk):
+    """Close collections on a loan without deleting or rewriting its ledger."""
+    loan = get_object_or_404(
+        Loan.objects.select_for_update().select_related('customer', 'assigned_collector'), pk=pk
+    )
+    if request.user.role == 'COLLECTOR':
+        if not _collector_can(request.user, 'can_modify_terms'):
+            return HttpResponseForbidden('Admin has not granted you permission to close loans.')
+        if loan.assigned_collector_id not in _collector_loan_edit_scope_ids(request.user):
+            return HttpResponseForbidden('This loan is outside your assigned accounts.')
+    reason = (request.POST.get('reason') or '').strip()
+    if len(reason) < 5:
+        messages.error(request, 'Enter a closure reason of at least 5 characters.')
+        return redirect('loan_statement', pk=pk)
+    if loan.status == 'CLOSED':
+        messages.info(request, 'This loan is already closed.')
+        return redirect('loan_statement', pk=pk)
+    if loan.status == 'COMPLETED' or loan.balance <= 0:
+        messages.info(request, 'This loan is already fully repaid. No closure action is needed.')
+        return redirect('loan_statement', pk=pk)
+    if loan.status not in ('ACTIVE', 'SUSPENDED'):
+        messages.error(request, 'Only active or suspended loans can be closed.')
+        return redirect('loan_statement', pk=pk)
+
+    before_status = loan.status
+    outstanding = loan.balance
+    loan.status = 'CLOSED'
+    loan.save(update_fields=['status'])
+    AuditLog.objects.create(
+        actor=request.user, action='LOAN_CLOSED', entity='Loan', entity_id=str(loan.pk),
+        details={
+            'previous_status': before_status, 'new_status': 'CLOSED',
+            'reason': reason, 'principal': str(loan.principal),
+            'total_payable': str(loan.total_payable),
+            'verified_paid': str(loan.paid_amount),
+            'remaining_balance_at_closure': str(outstanding),
+            'ledger_preserved': True,
+        },
+    )
+    Notification.objects.create(
+        user=loan.customer, title='Loan account closed',
+        message=(f'Loan LN{loan.pk:06d} has been closed by UPAY BICARES. '
+                 'No further installment collection requests will be accepted for this loan. '
+                 + (f'The recorded balance at closure is ₹{outstanding:.2f}. ' if outstanding > 0 else '')
+                 + 'Contact the administration team if you need clarification.'),
+    )
+    messages.success(request, f'Loan LN{loan.pk:06d} closed. Its payment and installment history has been preserved.')
+    if loan.application_id and request.POST.get('return_to') == 'application_detail':
+        return redirect('application_detail', pk=loan.application_id)
+    return redirect('loan_statement', pk=pk)
+
+
 def loan_statement(request, pk):
-    """View a loan account statement with a strict role-based loan scope."""
+    """Display a loan statement to its owner or authorized management staff."""
     loan = get_object_or_404(Loan.objects.select_related('customer', 'assigned_collector').prefetch_related(
         'installments__allocations__payment', 'payments__allocations__installment'
     ), pk=pk)
     if request.user.role == 'CUSTOMER':
         allowed = loan.customer_id == request.user.pk
     elif request.user.role == 'COLLECTOR':
-        # Keep statement access consistent with the rest of the Supervisor
-        # collection scope: own loans plus loans assigned to group members.
-        allowed = loan.assigned_collector_id in _collector_team_ids(request.user)
+        allowed = loan.assigned_collector_id in (_collector_loan_edit_scope_ids(request.user) if _collector_can(request.user, 'can_modify_terms') else _collector_team_ids(request.user))
     else:
         allowed = request.user.role == 'ADMIN'
     if not allowed:
         return HttpResponseForbidden('You do not have access to this loan statement.')
-    installments = list(loan.installments.all())
+    installments = list(loan.installments.filter(is_current=True, scheduled_amount__gt=0).all())
     payments_qs = loan.payments.select_related('recorded_by', 'verified_by', 'receiving_collector').prefetch_related('allocations__installment').order_by('-created_at')
     payments_list = list(payments_qs)
     context = {
-        'loan': loan, 'installments': installments, 'statement_payments': payments_list,
+        'loan': loan, 'installments': installments,
+        'can_modify_loan': (request.user.role == 'ADMIN' or (request.user.role == 'COLLECTOR' and _collector_can(request.user, 'can_modify_terms') and loan.assigned_collector_id in _collector_loan_edit_scope_ids(request.user))),
+        'loan_edit_form': LoanModificationForm(loan=loan) if (request.user.role == 'ADMIN' or (request.user.role == 'COLLECTOR' and _collector_can(request.user, 'can_modify_terms') and loan.assigned_collector_id in _collector_loan_edit_scope_ids(request.user))) else None,
+        'can_close_loan': (loan.status in ('ACTIVE','SUSPENDED') and (request.user.role == 'ADMIN' or (request.user.role == 'COLLECTOR' and _collector_can(request.user, 'can_modify_terms') and loan.assigned_collector_id in _collector_loan_edit_scope_ids(request.user)))),
+        'effective_loan_status': 'Closed' if loan.status == 'CLOSED' else ('Fully Repaid' if loan.balance <= 0 else loan.get_status_display()), 'statement_payments': payments_list,
         'pending_total': sum((p.amount for p in payments_list if p.status == 'PENDING'), Decimal('0.00')) ,
         'verified_total': loan.paid_amount, 'outstanding_total': loan.balance,
+        'schedule_revision_history': AuditLog.objects.filter(
+            entity='Loan', entity_id=str(loan.pk), action='ACTIVE_LOAN_TERMS_MODIFIED'
+        ).select_related('actor').order_by('-created_at')[:20],
         'generated_at': timezone.localtime(timezone.now()),
     }
     if request.GET.get('format') == 'pdf':
@@ -1028,6 +1659,7 @@ def _loan_statement_pdf(request, context):
 
 @login_required
 @never_cache
+@_collector_permission_required('can_view_payments')
 def payment_receipt(request, pk):
     """Generate a downloadable receipt only for a verified payment in the caller's scope."""
     payment = get_object_or_404(
@@ -1066,7 +1698,6 @@ def payment_receipt(request, pk):
     story = [Paragraph(escape(company_name), styles['Heading2']), Paragraph('PAYMENT RECEIPT', styles['ReceiptTitle']),
              Paragraph('This receipt confirms that the payment below has been verified in the UPAY BICARES ledger.', styles['BodyText']), Spacer(1, 7*mm)]
     customer_name = escape(payment.customer.get_full_name().strip() or payment.customer.username)
-    receiver_name = payment.receiving_collector.get_full_name().strip() if payment.receiving_collector else ''
     recorder_name = payment.recorded_by.get_full_name().strip() if payment.recorded_by else 'Customer'
     verifier_name = payment.verified_by.get_full_name().strip() if payment.verified_by else '—'
     rows = [
@@ -1074,7 +1705,6 @@ def payment_receipt(request, pk):
         ['Customer', customer_name], ['Customer ID', payment.customer.public_id or '—'],
         ['Loan ID', f'LN{payment.loan_id:06d}'], ['Payment method', payment.get_method_display()],
         ['Amount received', f'INR {payment.amount:,.2f}'], ['Transaction reference', payment.reference or '—'],
-        ['Receiving Collector', receiver_name or '—'], ['Receiving UPI ID', payment.receiving_upi_id or '—'],
         ['Recorded by', recorder_name], ['Verified by', verifier_name], ['Status', 'VERIFIED'],
     ]
     table = Table(rows, colWidths=[52*mm, 112*mm], hAlign='LEFT')
@@ -1160,6 +1790,7 @@ def _financial_report_data(request):
 
 
 @role_required('ADMIN','COLLECTOR')
+@_collector_permission_required('can_view_reports')
 def reports(request):
     data = _financial_report_data(request)
     export = request.GET.get('export', '').lower()
@@ -1233,21 +1864,43 @@ def reports(request):
         response['Content-Disposition'] = f'attachment; filename="UPAY_payment_reconciliation_{data["start_date"]}_{data["end_date"]}.pdf"'
         response['Cache-Control'] = 'private, no-store'
         return response
+    all_payment_rows = data['payments']
+    all_loan_rows = data['loan_rows']
+    payment_page, querystring = _paginate_queryset(request, all_payment_rows, 30)
+    loan_page, _ = _paginate_queryset(request, all_loan_rows, 30, page_param='loan_page')
+    data.update({
+        'payments': payment_page.object_list, 'payment_page':payment_page,
+        'loan_rows':loan_page.object_list, 'loan_page':loan_page,
+        'pagination_query':querystring,
+    })
     return render(request, 'shared/reports.html', data)
 @role_required('ADMIN','COLLECTOR')
+@_collector_permission_required('can_view_assigned_accounts')
 def overdue_emis(request):
     loans = Loan.objects.filter(status='ACTIVE')
     if request.user.role == 'COLLECTOR':
         loans = loans.filter(assigned_collector_id__in=_collector_team_ids(request.user))
     rows = overdue_installments(loans)
+    q = request.GET.get('q', '').strip()[:120]
+    if q:
+        rows = [
+            (installment, amount) for installment, amount in rows
+            if q.lower() in (installment.loan.customer.get_full_name() or '').lower()
+            or q.lower() in installment.loan.customer.public_id.lower()
+            or q.lower() in f'LN{installment.loan_id:06d}'.lower()
+            or q.lower() in installment.loan.customer.phone.lower()
+        ]
     total = sum((amount for _installment, amount in rows), Decimal('0.00'))
+    page_obj, querystring = _paginate_queryset(request, rows, 30)
     return render(request, 'shared/overdue_emis.html', {
-        'overdue_rows': rows, 'overdue_total': total,
-        'overdue_count': len(rows), 'today': timezone.localdate(),
+        'overdue_rows': page_obj.object_list, 'page_obj':page_obj,
+        'pagination_query':querystring, 'q':q,
+        'overdue_total': total, 'overdue_count': len(rows), 'today': timezone.localdate(),
     })
 
 
 @role_required('ADMIN','COLLECTOR')
+@_collector_permission_required('can_send_notifications')
 @require_POST
 def send_emi_reminder_view(request, pk):
     installment = get_object_or_404(Installment.objects.select_related('loan', 'loan__customer'), pk=pk)
@@ -1390,7 +2043,7 @@ def audit_logs(request):
         return response
 
     paginator = Paginator(logs, 50)
-    page_obj = paginator.get_page(request.GET.get('page'))
+    page_obj = paginator.get_page(request.GET.get(page_param))
     filters = {'action': action, 'entity': entity, 'actor': actor_id, 'date_from': request.GET.get('date_from', ''), 'date_to': request.GET.get('date_to', '')}
     return render(request, 'admin/audit.html', {'page_obj': page_obj, 'logs': page_obj.object_list, 'filters': filters, 'total_count': logs.count()})
 
@@ -1489,6 +2142,7 @@ def system_settings(request):
         'minimum_loan_amount': '1000.00', 'maximum_loan_amount': '100000.00',
         'default_annual_rate': '12.00', 'default_loan_frequency': 'WEEKLY',
         'allow_cash_payments': True, 'allow_upi_payments': True,
+        'merchant_upi_id': '', 'merchant_payee_name': 'UPAY BICARES',
         'in_app_notifications': True, 'email_notifications': False,
         'maintenance_mode': False, 'maintenance_message': 'We are performing scheduled maintenance. Please try again shortly.',
         'session_timeout_minutes': 30, 'max_document_upload_mb': 5,
@@ -1501,6 +2155,14 @@ def system_settings(request):
         tz = posted.get('timezone', '').strip()
         frequency = posted.get('default_loan_frequency', '').strip().upper()
         message = posted.get('maintenance_message', '').strip()
+        merchant_upi_id = posted.get('merchant_upi_id', '').strip()
+        merchant_payee_name = posted.get('merchant_payee_name', 'UPAY BICARES').strip() or 'UPAY BICARES'
+        if merchant_upi_id and not re.fullmatch(r'[A-Za-z0-9._-]{2,256}@[A-Za-z0-9.-]{2,64}', merchant_upi_id):
+            errors = ['Enter a valid company Merchant UPI ID / VPA.']
+        else:
+            errors = []
+        if len(merchant_payee_name) > 80:
+            errors.append('Merchant display name must be 80 characters or fewer.')
         try:
             minimum = Decimal(posted.get('minimum_loan_amount', ''))
             maximum = Decimal(posted.get('maximum_loan_amount', ''))
@@ -1526,6 +2188,8 @@ def system_settings(request):
                 'default_loan_frequency': frequency,
                 'allow_cash_payments': posted.get('allow_cash_payments') == 'on',
                 'allow_upi_payments': posted.get('allow_upi_payments') == 'on',
+                'merchant_upi_id': merchant_upi_id,
+                'merchant_payee_name': merchant_payee_name,
                 'in_app_notifications': posted.get('in_app_notifications') == 'on',
                 'email_notifications': posted.get('email_notifications') == 'on',
                 'maintenance_mode': posted.get('maintenance_mode') == 'on',

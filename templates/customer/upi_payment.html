@@ -1,41 +1,17 @@
 {% extends 'base.html' %}
-{% block title %}Confirm UPI Payment | UPAY BICARES{% endblock %}
+{% block title %}Review Payment Bill | UPAY BICARES{% endblock %}
 {% block content %}
-<div class="row justify-content-center">
-  <div class="col-lg-7 col-xl-6">
-    <div class="panel">
-      <div class="section-label">UPI PAYMENT</div>
-      <h2 class="h4 mb-2">Confirm your payment</h2>
-      <p class="muted">Do you want to confirm this payment and continue to your UPI app?</p>
-      <div class="rounded-3 p-3 mb-3" style="background:var(--surface-soft, #f3f6f9)">
-        <div class="d-flex justify-content-between py-2"><span class="muted">Loan account</span><strong>LN{{ loan.id|stringformat:'06d' }}</strong></div>
-        <div class="d-flex justify-content-between py-2"><span class="muted">Payment amount</span><strong class="fs-4">₹{{ amount|floatformat:2 }}</strong></div>
-        <div class="d-flex justify-content-between py-2"><span class="muted">Receiving Collector</span><strong>{{ receiver_name }}</strong></div>
-        <div class="d-flex justify-content-between py-2"><span class="muted">UPI ID</span><strong>{{ receiver_upi_id }}</strong></div>
-      </div>
-      <a class="btn btn-green w-100" href="{{ upi_uri }}" id="openUpiApp"><i class="bi bi-phone me-2"></i>Open UPI App (Full details)</a>
-      <details class="mt-3">
-        <summary class="small">Having trouble? Try diagnostic UPI links</summary>
-        <p class="small muted mt-2">These options help identify which payment-link parameter your banking app rejects. Check the receiver and amount carefully. Do not complete more than one transfer for the same instalment.</p>
-        <div class="d-grid gap-2">
-          <a class="btn btn-outline-secondary" href="{{ amount_upi_uri }}">Test 2: Receiver + amount</a>
-          <a class="btn btn-outline-secondary" href="{{ basic_upi_uri }}">Test 1: Receiver only</a>
-        </div>
-      </details>
-      <p class="small muted mt-3 mb-0">After completing a transfer, return to this browser page. If it does not return automatically, switch back to your browser manually.</p>
-      <hr class="my-4">
-      <h3 class="h6">After returning from your UPI app</h3>
-      <p class="small muted">Enter the amount actually paid below. UTR/reference is optional. Your submission will remain pending until the receiving Collector or Admin verifies it.</p>
-      <form method="post" action="{% url 'customer_loan_payment' loan.id %}" class="row g-3">
-        {% csrf_token %}
-        <input type="hidden" name="intent_token" value="{{ intent_token }}">
-        <div class="col-md-6"><label class="form-label" for="amountPaid">Amount actually paid (₹)</label><input class="form-control" id="amountPaid" name="amount_paid" type="number" min="0.01" step="0.01" max="{{ loan.balance }}" value="{{ amount|floatformat:2 }}" required></div>
-        <div class="col-md-6"><label class="form-label" for="reference">UPI reference / UTR (optional)</label><input class="form-control" id="reference" name="reference" maxlength="120" placeholder="Enter if available"></div>
-        <div class="col-12"><button class="btn btn-primary w-100" type="submit">Submit payment details</button></div>
-      </form>
-      <div class="alert alert-warning mt-3 mb-0 small">Important: Opening or returning from a UPI app does not confirm that money was received. Do not submit unless you completed the transfer. The loan balance updates only after verification.</div>
-      <a href="{% url 'customer_loans' %}" class="btn btn-link px-0 mt-2">Cancel and return to My Loans</a>
-    </div>
-  </div>
-</div>
+<div class="page-head"><div><div class="section-label">LOAN PAYMENT</div><h2>Review Payment Bill</h2><p class="muted">Check the receiving Collector and outstanding balance before opening your UPI app.</p></div><span class="status">LN{{ loan.id|stringformat:'06d' }}</span></div>
+<div class="row justify-content-center"><div class="col-lg-9"><div class="panel">
+  <div class="d-flex justify-content-between align-items-start flex-wrap gap-2"><div><div class="small muted">UPAY BICARES · PAYMENT BILL</div><h4 class="mb-1">Loan repayment</h4><div class="small muted">Loan ID: LN{{ loan.id|stringformat:'06d' }}</div></div><span class="badge bg-info text-dark">Amount not pre-filled</span></div><hr>
+  <div class="row g-3"><div class="col-sm-6"><div class="small muted">Receiving Collector</div><strong>{{ receiver_name }}</strong></div><div class="col-sm-6"><div class="small muted">Personal UPI ID</div><strong>{{ receiver_upi_id }}</strong></div><div class="col-12"><div class="small muted">Total outstanding loan balance</div><div class="display-6 fw-bold">₹{{ outstanding_balance|floatformat:2 }}</div><div class="small muted">Pay any amount greater than ₹0 up to this outstanding balance. No amount is prefilled in the UPI app.</div></div></div>
+  <hr><h5 class="h6 fw-bold">Choose your UPI app</h5><p class="small muted">The app opens with the Collector UPI ID and name only. Enter the amount inside the UPI app, review the payee, and authorize payment there.</p>
+  <div class="row g-2"><div class="col-6 col-md-3"><a class="btn btn-outline-primary w-100" href="{{ app_links.gpay }}">Open GPay</a></div><div class="col-6 col-md-3"><a class="btn btn-outline-primary w-100" href="{{ app_links.phonepe }}">Open PhonePe</a></div><div class="col-6 col-md-3"><a class="btn btn-outline-primary w-100" href="{{ app_links.paytm }}">Open Paytm</a></div><div class="col-6 col-md-3"><a class="btn btn-outline-primary w-100" href="{{ app_links.bhim }}">Open BHIM</a></div></div>
+  <div class="alert alert-warning small mt-3">App-specific links are best-effort and depend on the installed app/version. If a button does not open, use the QR or copy the UPI ID. These are payer-initiated links, not push Collect Requests or bill notifications. They do not bypass bank restrictions.</div>
+  <div class="row g-3 align-items-center mt-1"><div class="col-md-5 text-center"><img src="{{ upi_qr_data_uri }}" alt="UPI QR without preset amount" class="img-fluid border rounded-3 p-2 bg-white" style="max-width:240px;width:100%"><a class="btn btn-sm btn-outline-success mt-2" href="{{ upi_qr_data_uri }}" download="UPAY_LN{{ loan.id|stringformat:'06d' }}_UPI_QR.png">Download QR</a></div><div class="col-md-7"><label class="form-label" for="billUpiId">Collector UPI ID</label><div class="input-group"><input class="form-control" id="billUpiId" value="{{ receiver_upi_id }}" readonly><button class="btn btn-outline-secondary" type="button" id="copyBillUpi">Copy</button></div><div class="small muted mt-2">QR also contains no amount. Your UPI app will ask you to enter the amount.</div></div></div>
+  <hr><h5 class="h6 fw-bold">After you complete payment</h5><p class="small muted">Return here and enter the exact amount you paid. Add UTR/reference if available. Your submission will be Verification Pending until the receiving Collector/Admin checks the receiving bank account.</p>
+  <form method="post" action="{% url 'customer_loan_payment' loan.id %}" class="row g-3">{% csrf_token %}<input type="hidden" name="intent_token" value="{{ intent_token }}"><div class="col-md-6"><label class="form-label" for="amountPaid">Amount actually paid (₹)</label><input class="form-control" id="amountPaid" name="amount_paid" type="number" min="0.01" max="{{ outstanding_balance }}" step="0.01" placeholder="Enter amount paid" required></div><div class="col-md-6"><label class="form-label" for="reference">UPI reference / UTR (optional)</label><input class="form-control" id="reference" name="reference" maxlength="120" placeholder="Enter UTR if available"></div><div class="col-12"><button class="btn btn-green w-100" type="submit">Confirm – I have paid</button></div></form>
+  <div class="alert alert-info small mt-3 mb-0">Submitting this form does not prove settlement. Only a verified bank credit can change status to Paid and reduce your loan balance. If your bank debited you but the Collector did not receive the money, contact your bank/UPI app to raise a dispute; UPAY cannot automatically refund it.</div><a href="{% url 'customer_loans' %}" class="btn btn-link px-0 mt-2">Cancel and return to My Loans</a>
+</div></div></div>
+<script>(()=>{const b=document.getElementById('copyBillUpi'),f=document.getElementById('billUpiId');if(b&&f)b.addEventListener('click',async()=>{try{if(navigator.clipboard&&window.isSecureContext)await navigator.clipboard.writeText(f.value);else{f.select();document.execCommand('copy')}b.textContent='Copied'}catch(e){f.select()}})})();</script>
 {% endblock %}

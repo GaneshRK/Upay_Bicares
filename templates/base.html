@@ -36,24 +36,18 @@
                   <li class="nav-item"><a class="nav-link" href="/customer/loans/">My Loans</a></li>
                   <li class="nav-item"><a class="nav-link" href="/customer/apply/">Loan Request</a></li>
                 {% elif user.role == 'COLLECTOR' %}
-                  <li class="nav-item"><a class="nav-link" href="/collector/customers/">Customers</a></li>
-                  {% if user.is_supervisor or user.loan_permissions.can_view_applications %}<li class="nav-item"><a class="nav-link" href="/management/applications/">Applications</a></li>{% endif %}
-                  <li class="nav-item"><a class="nav-link" href="/collector/cash-collection/">Cash Collection</a></li>
-                  <li class="nav-item"><a class="nav-link" href="/management/payments/">Payments</a></li>
-                  <li class="nav-item"><a class="nav-link" href="/management/overdue-emis/">Overdue EMIs</a></li>
-                  <li class="nav-item"><a class="nav-link" href="/management/reports/">Reports</a></li>
-                  {% if user.is_supervisor and user.can_switch_receiver %}<li class="nav-item"><a class="nav-link" href="/management/active-collector/">Receiving Collector</a></li>{% endif %}
+                  {% if collector_access.can_view_customers %}<li class="nav-item"><a class="nav-link" href="/collector/customers/">Customers</a></li>{% endif %}
+                  {% if collector_access.can_view_applications %}<li class="nav-item"><a class="nav-link" href="/management/applications/">Applications</a></li>{% endif %}
+                  {% if collector_access.can_record_collections %}<li class="nav-item"><a class="nav-link" href="/collector/cash-collection/">Cash Collection</a></li>{% endif %}
+                  {% if collector_access.can_view_payments %}<li class="nav-item"><a class="nav-link" href="/management/payments/">Payments</a></li>{% endif %}
+                  {% if collector_access.can_view_assigned_accounts %}<li class="nav-item"><a class="nav-link" href="/management/overdue-emis/">Overdue EMIs</a></li>{% endif %}
+                  {% if collector_access.can_view_reports %}<li class="nav-item"><a class="nav-link" href="/management/reports/">Reports</a></li>{% endif %}
                 {% else %}
                   <li class="nav-item"><a class="nav-link" href="{% url 'system_settings' %}"><i class="bi bi-sliders me-1"></i>System Settings</a></li>
                   <li class="nav-item"><a class="nav-link" href="{% url 'company_settings' %}">Branding</a></li>
                   <li class="nav-item"><a class="nav-link" href="/management/applications/">Applications</a></li>
                   <li class="nav-item"><a class="nav-link" href="/management/collectors/">Collectors</a></li>
                   <li class="nav-item"><a class="nav-link" href="/management/payments/">Payments</a></li>
-                  <li class="nav-item"><a class="nav-link" href="/management/overdue-emis/">Overdue EMIs</a></li>
-                  <li class="nav-item"><a class="nav-link" href="/management/reports/">Reports</a></li>
-                  <li class="nav-item"><a class="nav-link" href="/management/audit-logs/">Audit & Security</a></li>
-                  <li class="nav-item"><a class="nav-link" href="/management/backups/">Backups</a></li>
-                  <li class="nav-item"><a class="nav-link" href="/management/active-collector/">Receiving Collector</a></li>
                 {% endif %}
                 <li class="nav-item"><a class="nav-link" href="{% url 'password_change' %}">Change Password</a></li>
                 <li class="nav-item user-chip"><span class="nav-link"><i class="bi bi-person-circle me-1"></i>{{ user.first_name|default:user.username }}</span></li>
@@ -95,6 +89,9 @@
           <a href="/" class="footer-link">Home</a>
           {% if user.is_authenticated %}<a href="/dashboard/" class="footer-link">Dashboard</a>{% else %}<a href="/accounts/login/" class="footer-link">Sign in</a><a href="/accounts/signup/" class="footer-link">Create account</a>{% endif %}
           <span>{{ company_settings.tagline|default:"Small Support • Brighter Tomorrow" }}</span>
+          <a class="footer-link" href="mailto:upaybicares@gmail.com">upaybicares@gmail.com</a>
+          <a class="footer-link" href="tel:+919150194869">+91 91501 94869</a>
+          <a class="footer-link" href="/#contact">Business address</a>
         </div>
       </div>
     </footer>

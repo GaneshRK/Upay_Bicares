@@ -1,0 +1,11 @@
+{% extends 'base.html' %}
+{% block title %}My UPI Profile | UPAY BICARES{% endblock %}
+{% block content %}
+<div class="page-head"><div><div class="section-label">COLLECTOR ACCOUNT</div><h2>My Personal UPI Profile</h2><p class="muted">Submit the personal UPI ID belonging to you. An Admin must approve it before it can be selected as the receiving account.</p></div><span class="status">{{ collector.public_id }}</span></div>
+<div class="row justify-content-center"><div class="col-lg-7"><div class="panel">
+  <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3"><h5 class="mb-0">Receiving UPI details</h5>{% if collector.upi_approved %}<span class="badge bg-success">Admin approved</span>{% elif collector.upi_id %}<span class="badge bg-warning text-dark">Pending Admin approval</span>{% else %}<span class="badge bg-secondary">Not configured</span>{% endif %}</div>
+  <form method="post">{% csrf_token %}<label class="form-label" for="upi_id">Your Personal UPI ID</label><input class="form-control" id="upi_id" name="upi_id" maxlength="120" value="{{ collector.upi_id }}" placeholder="yourname@okaxis" autocomplete="off"><div class="form-text mb-3">Example format: name@okaxis, mobile@ybl. Do not enter your UPI PIN, OTP, bank password or card details.</div><button class="btn btn-green" type="submit">Save UPI ID for Admin approval</button><a class="btn btn-outline-secondary ms-2" href="{% url 'dashboard' %}">Back</a></form>
+  <hr><h6>How approval works</h6><ol class="small muted mb-0"><li>You save your UPI ID.</li><li>Admin reviews and approves the destination.</li><li>Only active Collectors with an approved UPI ID can be selected for new customer payments.</li><li>If you change the UPI ID later, approval is reset and Admin must approve it again.</li></ol>
+  {% if collector.upi_approved %}<div class="alert alert-success small mt-3 mb-0">Your current UPI ID is approved. If it is already assigned as the active receiving destination, new payment requests continue to use the saved Active Collector snapshot until Admin changes the assignment.</div>{% elif collector.upi_id %}<div class="alert alert-warning small mt-3 mb-0">Your UPI ID is not yet eligible for payment routing. Ask Admin to review it in Collector Management.</div>{% endif %}
+</div></div></div>
+{% endblock %}

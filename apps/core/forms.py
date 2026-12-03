@@ -1,9 +1,11 @@
 import re
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import date
 from pathlib import Path
 
 from django import forms
+from django.db.models import Sum
+from django.utils import timezone
 from django.contrib.auth.forms import UserCreationForm
 from django.contrib.auth.password_validation import validate_password
 
@@ -34,16 +36,13 @@ class IndianMobileNumberMixin:
 
 
 class CollectorCreationForm(IndianMobileNumberMixin, forms.Form):
-    """Admin form for creating a Collector with a validated UPI destination."""
+    """Admin form for creating a Collector account without personal payment routing."""
     full_name = forms.CharField(max_length=160, label='Full name', widget=forms.TextInput(attrs={'class': 'form-control', 'autocomplete': 'name'}))
     email = forms.EmailField(label='Email address', widget=forms.EmailInput(attrs={'class': 'form-control', 'autocomplete': 'email'}))
     phone = forms.CharField(max_length=20, label='Mobile number', widget=forms.TextInput(attrs={'class': 'form-control', 'type': 'tel', 'inputmode': 'tel', 'placeholder': '+91 9876543210'}))
-    upi_id = forms.CharField(max_length=120, label='UPI ID / VPA', widget=forms.TextInput(attrs={'class': 'form-control', 'placeholder': 'name@bank', 'autocomplete': 'off'}))
     password = forms.CharField(min_length=8, label='Temporary password', widget=forms.PasswordInput(attrs={'class': 'form-control', 'autocomplete': 'new-password'}))
     confirm_password = forms.CharField(min_length=8, label='Confirm temporary password', widget=forms.PasswordInput(attrs={'class': 'form-control', 'autocomplete': 'new-password'}))
     group = forms.ModelChoiceField(queryset=CollectorGroup.objects.all().order_by('name'), required=False, empty_label='No group assigned', widget=forms.Select(attrs={'class': 'form-select'}))
-    is_supervisor = forms.BooleanField(required=False, label='Enable Supervising Collector privileges')
-    can_switch_receiver = forms.BooleanField(required=False, label='Allow this supervisor to switch the receiving Collector')
     is_active = forms.BooleanField(required=False, initial=True, label='Account active')
 
     def clean_email(self):
@@ -55,17 +54,8 @@ class CollectorCreationForm(IndianMobileNumberMixin, forms.Form):
     def clean_phone(self):
         return self.normalize_indian_mobile(self.cleaned_data.get('phone'))
 
-    def clean_upi_id(self):
-        value = (self.cleaned_data.get('upi_id') or '').strip()
-        # Basic VPA format validation only; this does not verify ownership or settlement capability.
-        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,254}@[A-Za-z][A-Za-z0-9.-]{1,62}', value):
-            raise forms.ValidationError('Enter a valid UPI ID, for example name@bank.')
-        return value
-
     def clean(self):
         cleaned = super().clean()
-        if cleaned.get('can_switch_receiver') and not cleaned.get('is_supervisor'):
-            self.add_error('can_switch_receiver', 'Only a Supervising Collector can be allowed to switch the receiving Collector.')
         password = cleaned.get('password')
         confirmation = cleaned.get('confirm_password')
         if password and confirmation and password != confirmation:
@@ -171,7 +161,7 @@ class ApplicationForm(forms.ModelForm):
         fields = [
             'address', 'date_of_birth', 'employment_type', 'occupation', 'monthly_income',
             'existing_loans', 'existing_loan_details', 'aadhaar_number', 'pan_number',
-            'product', 'requested_amount', 'frequency', 'duration', 'purpose',
+            'product', 'requested_amount', 'purpose',
             'identity_document', 'address_document', 'income_document',
         ]
         widgets = {
@@ -179,7 +169,6 @@ class ApplicationForm(forms.ModelForm):
             'date_of_birth': forms.DateInput(attrs={'type': 'date', 'autocomplete': 'bday'}),
             'monthly_income': forms.NumberInput(attrs={'min': '0', 'step': '0.01'}),
             'requested_amount': forms.NumberInput(attrs={'min': '1', 'step': '0.01'}),
-            'duration': forms.NumberInput(attrs={'min': '1', 'step': '1'}),
             'existing_loan_details': forms.Textarea(attrs={'rows': 2, 'placeholder': 'Lender, outstanding balance and EMI, if applicable'}),
             'purpose': forms.Textarea(attrs={'rows': 3}),
             'aadhaar_number': forms.TextInput(attrs={'inputmode': 'numeric', 'maxlength': '12', 'placeholder': 'Optional – 12 digits'}),
@@ -334,18 +323,22 @@ class PaymentForm(forms.ModelForm):
 class ApplicationReviewForm(forms.ModelForm):
     class Meta:
         model = LoanApplication
-        fields = ['proposed_amount', 'proposed_interest_rate', 'proposed_frequency', 'proposed_duration']
+        fields = ['proposed_amount', 'proposed_interest_rate', 'proposed_frequency', 'proposed_duration', 'proposed_installment_amount', 'proposed_first_due_date']
         widgets = {
             'proposed_amount': forms.NumberInput(attrs={'class': 'form-control', 'min': '1', 'step': '0.01'}),
             'proposed_interest_rate': forms.NumberInput(attrs={'class': 'form-control', 'min': '0', 'max': '100', 'step': '0.01'}),
             'proposed_frequency': forms.Select(attrs={'class': 'form-select'}),
-            'proposed_duration': forms.NumberInput(attrs={'class': 'form-control', 'min': '1', 'step': '1'}),
+            'proposed_duration': forms.NumberInput(attrs={'class': 'form-control', 'min': '1', 'max': '520', 'step': '1'}),
+            'proposed_installment_amount': forms.NumberInput(attrs={'class': 'form-control', 'min': '0.01', 'step': '0.01'}),
+            'proposed_first_due_date': forms.DateInput(attrs={'class': 'form-control', 'type': 'date'}),
         }
         labels = {
             'proposed_amount': 'Proposed principal (₹)',
             'proposed_interest_rate': 'Proposed annual interest rate (%)',
             'proposed_frequency': 'Proposed repayment frequency',
-            'proposed_duration': 'Proposed duration (installments)',
+            'proposed_duration': 'Number of installments',
+            'proposed_installment_amount': 'Installment amount (₹)',
+            'proposed_first_due_date': 'First installment due date',
         }
 
     def clean(self):
@@ -353,12 +346,17 @@ class ApplicationReviewForm(forms.ModelForm):
         amount = cleaned.get('proposed_amount')
         rate = cleaned.get('proposed_interest_rate')
         duration = cleaned.get('proposed_duration')
+        installment_amount = cleaned.get('proposed_installment_amount')
         if amount is not None and amount <= 0:
             self.add_error('proposed_amount', 'Proposed amount must be greater than zero.')
         if rate is not None and (rate < 0 or rate > 100):
             self.add_error('proposed_interest_rate', 'Interest rate must be between 0 and 100%.')
         if duration is not None and not 1 <= duration <= 520:
             self.add_error('proposed_duration', 'Duration must be between 1 and 520 installments.')
+        if installment_amount is not None and installment_amount <= 0:
+            self.add_error('proposed_installment_amount', 'Installment amount must be greater than zero.')
+        if amount is not None and duration is not None and installment_amount is not None and installment_amount * duration < amount:
+            self.add_error('proposed_installment_amount', 'Installment amount × duration must cover the approved purchase amount.')
         return cleaned
 
 
@@ -421,4 +419,54 @@ class CashCollectionForm(forms.Form):
         if loan and amount is not None:
             if amount > loan.balance:
                 self.add_error('amount', f'Cash amount cannot exceed the outstanding balance of ₹{loan.balance:.2f}.')
+        return cleaned
+
+
+class LoanModificationForm(forms.Form):
+    """Validate a complete replacement repayment plan; payments are reallocated FIFO."""
+    principal = forms.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.01"), label="Principal amount (₹)")
+    total_interest = forms.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.00"), label="Total interest (₹)")
+    total_payable = forms.DecimalField(max_digits=12, decimal_places=2, required=False, disabled=True, label="Calculated total payable (₹)")
+    interest_method = forms.ChoiceField(choices=[("FLAT", "Flat"), ("REDUCING", "Reducing balance")], label="Interest calculation method")
+    start_date = forms.DateField(label="Loan start date", widget=forms.DateInput(attrs={"type": "date"}))
+    frequency = forms.ChoiceField(choices=[("WEEKLY", "Weekly"), ("MONTHLY", "Monthly")], label="Installment frequency")
+    duration = forms.IntegerField(min_value=1, max_value=520, label="Total number of installments")
+    installment_amount = forms.DecimalField(max_digits=12, decimal_places=2, required=False, disabled=True, label="Average installment amount (₹)")
+
+    def __init__(self, *args, loan=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.loan = loan
+        self.first_due_date = None
+        if loan is not None and not self.is_bound:
+            ordered_rows = loan.installments.filter(is_current=True, scheduled_amount__gt=0).order_by("due_date", "number")
+            next_row = next((row for row in ordered_rows if row.outstanding > 0), None)
+            if next_row is None:
+                next_row = ordered_rows.last()
+            self.first_due_date = next_row.due_date if next_row else None
+            self.initial.update({
+                "principal": loan.principal, "total_interest": loan.total_interest,
+                "total_payable": loan.total_payable, "interest_method": loan.interest_method,
+                "start_date": loan.start_date, "frequency": loan.frequency,
+                "duration": loan.duration,
+                "installment_amount": (loan.total_payable / max(1, loan.duration)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
+            })
+
+    def clean(self):
+        cleaned = super().clean()
+        principal, interest, duration = cleaned.get("principal"), cleaned.get("total_interest"), cleaned.get("duration")
+        if principal is None or interest is None or duration is None:
+            return cleaned
+        payout = (principal + interest).quantize(Decimal("0.01"))
+        cleaned["total_payable"] = payout
+        cleaned["installment_amount"] = (payout / duration).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if self.loan is not None:
+            verified_paid = self.loan.paid_amount or Decimal("0.00")
+            if payout < verified_paid:
+                self.add_error("total_interest", "Revised total payable cannot be less than verified payments already received.")
+            current_rows = self.loan.installments.filter(is_current=True)
+            ordered_rows = current_rows.filter(scheduled_amount__gt=0).order_by("due_date", "number")
+            next_row = next((row for row in ordered_rows if row.outstanding > 0), None)
+            if next_row is None:
+                next_row = ordered_rows.last()
+            self.first_due_date = next_row.due_date if next_row else None
         return cleaned

@@ -248,3 +248,27 @@ img, video, iframe { max-width: 100%; }
   .decision-note { min-width: 0; max-width: 100%; }
   .table { min-width: 600px; }
 }
+
+/* Task 12.7.1 – simplified English-only customer loan portal */
+.customer-page-head { margin-bottom: 22px; }
+.customer-loan-list { display: grid; gap: 16px; }
+.customer-loan-card { padding: clamp(17px, 2.5vw, 25px); border: 1px solid #e5ebf1; }
+.customer-loan-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding-bottom: 16px; border-bottom: 1px solid #edf1f5; }
+.customer-loan-heading h5 { color: var(--navy); font-weight: 800; letter-spacing: .01em; }
+.customer-account-mark { color: #7890a8; font-size: 9px; font-weight: 800; letter-spacing: .12em; white-space: nowrap; }
+.customer-loan-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; padding: 20px 0; }
+.customer-metric { min-width: 0; display: flex; flex-direction: column; gap: 7px; }
+.customer-metric span { color: var(--muted); font-size: 11px; font-weight: 700; line-height: 1.4; }
+.customer-metric strong { color: var(--navy); font-size: clamp(17px, 2.2vw, 23px); font-weight: 850; overflow-wrap: anywhere; }
+.customer-metric-outstanding strong { color: var(--green-dark); }
+.customer-loan-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding-top: 14px; border-top: 1px solid #edf1f5; }
+.customer-pay-button { min-width: 130px; }
+.customer-payment-note { color: var(--muted); font-size: 11px; }
+.customer-dashboard-section { margin-top: 4px; }
+.customer-loan-metrics-dashboard { padding-bottom: 15px; }
+@media (max-width: 575.98px) {
+  .customer-loan-metrics { grid-template-columns: 1fr 1fr; gap: 17px 12px; }
+  .customer-loan-heading { align-items: flex-start; }
+  .customer-account-mark { font-size: 8px; }
+  .customer-pay-button { width: 100%; }
+}

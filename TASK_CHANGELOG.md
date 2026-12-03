@@ -1,3 +1,7 @@
+## V12.8.2 – Versioned loan restructuring and FIFO payment reallocation
+
+See `V12_8_2_CHANGELOG_AND_SETUP.md` for the PostgreSQL upgrade steps and verification commands.
+
 # UPAY BICARES – Task Change Log
 
 ## Task 1 – Customer My Loans and payment submission
@@ -506,3 +510,136 @@ See `AUDIT_REPORT_TASK11.md` for the detailed findings, corrected files, validat
 - Added assertions for automatic sanction of unassigned applications approved by an authorized Supervisor; the new loan is assigned to the acting Supervisor.
 - Added a regression assertion that the payment list renders customer-originated payments without a recorded-by user.
 - No database schema changes or migrations.
+
+## Task 12.5 – Company Merchant UPI QR and pending-payment fix
+- Replaced customer-facing direct UPI deep-link launch and diagnostic variants with a dynamic company Merchant UPI QR and same-device Copy UPI ID workflow.
+- Added company Merchant UPI ID and payee display name to Super Admin System Settings; customer funds are routed to this configured company VPA, not a Collector's personal UPI ID.
+- Changed active Collector assignment semantics to payment-verification assignment only; it no longer determines the UPI destination.
+- Customer payment submissions remain `PENDING` / **Verification Pending**, do not allocate EMI or reduce loan balance, and preserve the existing authorized Collector/Admin verification workflow.
+- Applied the configured company Merchant VPA to staff-entered UPI records as well.
+- Added QR/pending-payment regression tests and `TASK12_5_PAYMENT_PENDING_FIX.md`.
+- Added `qrcode[pil]` dependency. No database schema changes or migrations required.
+- Python compilation and QR generation smoke test passed. Full Django tests could not run because Django is not installed in this build environment and package installation is blocked by unavailable network access. Real bank/UPI acceptance still requires testing with the company's active merchant VPA.
+
+## Task 12.6 — Same-phone UPI QR share and Gallery flow
+
+### Updated files
+- `templates/customer/upi_payment.html`
+  - Added **Open UPI App / Share QR** using the Android/browser Web Share API with the generated QR PNG when file sharing is supported.
+  - Added a direct **Download QR Image** fallback.
+  - Added clear same-phone instructions: UPI app → Scan & Pay → Gallery → select QR image.
+  - Preserved Copy UPI ID as a fallback for apps that do not import QR images from Gallery.
+- `TASK_12_6_UNIVERSAL_UPI_QR_SHARE.md`
+  - Documents compatibility limitations, HTTPS requirement, and payment-verification rules.
+
+### Database changes
+- None. No migration required.
+
+### Compatibility note
+- Android does not provide one universal public intent that opens the internal scanner/gallery in every UPI app. The implementation shares the QR image through the system share sheet where supported and provides a download/gallery fallback; app behavior varies.
+- Web Share with files normally requires HTTPS. On HTTP, use Download QR.
+
+### Validation
+- JavaScript/template source review and Python syntax compilation are performed in this build. Full Django runtime tests require the project's installed dependencies and configured database.
+
+## Version 12.6 – Active Collector UPI destination correction
+- Customer QR payment initiation now uses the currently selected Active Collector's approved UPI ID.
+- Admin must approve a Collector UPI ID before that Collector can be selected as the active receiver.
+- Active Collector changes affect future QR initiations; each payment retains the receiving Collector and UPI ID snapshot from initiation.
+- Removed the requirement to configure a separate Company Merchant UPI ID for this collection flow.
+- Standard UPI QR sharing/download remains the cross-app fallback; there is no universal Android API to force-open every UPI app's internal QR scanner.
+
+
+## Version 12.6.2 – Gallery QR fallback\n- Removed direct UPI intent as the primary payment action because the receiving bank/app is restricting that route.\n- Made Save QR to Phone the primary action and added supported image sharing.\n- Added explicit Scan & Pay → Gallery instructions.\n- Payment remains pending until independently verified.\n
+
+## Task 12.6.3 – Payment verification lifecycle
+- Clarified customer return/submission as Verification Pending, never automatically Paid.
+- Clarified reviewer actions: Confirm received or Mark failed / not received with a reason.
+- Displayed rejected records as Failed / Not received without changing stored status values or requiring a migration.
+- Documented bank dispute/reversal handling when customer is debited but receiver is not credited.
+
+
+## Version 12.6.4 – UPI Bill Review and App Handoff
+- Added a bill-style review showing loan, active Collector payee, UPI ID and exact amount.
+- Added Open UPI App using the existing standard pre-filled UPI payment URI.
+- Added Decline / Cancel payment action that returns to My Loans without submitting payment.
+- Preserved QR Gallery fallback and the existing Verification Pending → Collector/Admin bank check → Verified or Failed workflow.
+- Documented that standard UPI intent is not a provider-generated collect request; true collect requests require an eligible PSP/acquirer integration.
+- No database schema changes or migrations.
+
+
+## Task 12.6.5 – Collector Personal UPI Profile
+- Added Collector self-service UPI profile submission.
+- UPI changes reset Admin approval; existing Active Collector and payment snapshots remain immutable.
+- Reused existing User fields; no migration required.
+
+
+## Version 12.6.6 – Customer-entered UPI amount and app chooser
+- Pay Now opens Payment Bill directly, with no amount entry on Loan Review.
+- Bill shows outstanding balance and Active Collector Personal UPI destination.
+- Separate GPay, PhonePe, Paytm and BHIM best-effort app links; amount omitted from all app intents and QR.
+- Customer enters amount in UPI app and submits actual amount/optional UTR after returning.
+- Admin and authorized Supervisors can correct only pending amounts with mandatory reason and append-only audit logging.
+- Verified/rejected payments remain immutable; EMI allocation remains after bank-credit verification only.
+- No database schema changes.
+
+## Version 12.7.1 – Customer Portal Redesign
+- Reworked the customer My Loans page into a simplified responsive loan-card layout.
+- Customer loan summaries expose only Principal Amount, Weekly Installment Amount (or Installment Amount for non-weekly legacy schedules), Current Outstanding, and the existing Pay Now action.
+- Removed customer-visible interest, total repayment, amount paid, next due, overdue installment detail, installment schedule, payment history, account statement link, and PDF download link.
+- Simplified the customer dashboard to show the same three allowed per-loan financial values; removed aggregate Total Paid and Remaining Balance cards.
+- Blocked customer access to detailed loan statement HTML and PDF endpoints; management statement access remains scoped to Collector/Admin.
+- Preserved loan application, payment submission route, existing records, and database schema.
+
+
+## Task 12.7.2 – Customer Payment Amount & Dummy Checkout
+- Replaced customer-facing Collector UPI bill/app handoff with a customer-entered payment amount page.
+- Added a review-to-checkout flow and test-only dummy checkout outcomes: simulated success, pending, and failure.
+- Dummy checkout creates immutable payment attempts using the existing Payment table; no database schema migration is required.
+- Simulated success and pending remain `PENDING` and do not allocate funds or reduce outstanding. Simulated failure is recorded as `REJECTED`.
+- Only the existing authorized payment verification workflow can mark a pending payment as verified and allocate it.
+- Added signed-format idempotency token validation, duplicate submission protection, customer ownership checks, audit entries, and customer notifications.
+- Added `DUMMY_CHECKOUT_ENABLED`; defaults to enabled only when `DEBUG=True`, and defaults off in production. Explicitly enable only in a controlled test environment.
+- PhonePe and all live payment gateway integrations remain disabled/on hold.
+
+## Version 12.7.3 – Payment Allocation & Outstanding Calculation
+- Hardened verified-payment allocation with row locking and atomic rollback.
+- Added oldest-due-first allocation for partial and excess payments.
+- Added payment/installment boundary validation and allocation audit details.
+- Added regression tests for partial, excess, pending, duplicate, cross-loan, and rollback cases.
+- No database schema changes or migrations.
+
+
+## Version 12.7.4 – Retire Active Collector and Personal UPI Dependencies\n- Removed personal UPI and Active Collector routing from active UI, forms, views, and URLs.\n- Kept historical database columns/tables and payment attribution snapshots intact to avoid data loss.\n- Kept company-level merchant UPI configuration separate from Collector personal UPI.\n- Added regression tests for removed routes, Collector form fields, and retained legacy history.\n
+## Task 12.7.5 — Collector Permission Management
+- Added individual Collector permission controls with least-privilege defaults for new accounts.
+- Preserved legacy access for existing Collectors until Admin explicitly saves a revised permission set.
+- Added audit history for complete permission updates and server-side checks for protected Collector workflows.
+- No schema migration; expanded flags are persisted in the existing append-only AuditLog JSON details.
+
+## Task 12.7.6 — Super Collector Management
+- Added a separate Super Collector dashboard and delegated team-management page using the existing `is_supervisor` designation.
+- Super Collectors can manage normal Collector membership, account status, and permissions only within their assigned groups.
+- Added backend scope checks, delegated permission audit entries, and regression tests.
+- Admin retains Super Collector designation and group assignment authority; no new role or database schema migration.
+
+## 12.7.7 — Installment Term Management
+- Enabled Admin and Super Collector editing of proposed installment terms before approval, subject to Super Collector group scope.
+- Preserved normal Collector permission checks and immutable active/sanctioned schedules.
+- Added actor/scope context to term-update audit entries.
+- No schema migration.
+
+
+## Task 12.7.8 – Installment Plan Configuration During Approval
+- Removed customer control of installment frequency and duration from the application form.
+- Added reviewer-entered installment amount and first due date to proposed terms.
+- Approval requires frequency, amount, duration, and first due date; schedule uses the entered amount and frequency.
+- Added additive SQL upgrade scripts for existing PostgreSQL and SQLite databases.
+
+## Task 12.7.9 – Payment & Financial Audit Improvements
+
+- Added an Admin-only per-payment audit trail with payment identity, recorder/verifier, timestamps, installment allocations, and chronological payment AuditLog events.
+- Added an Audit trail link to each payment in the Admin payment management screen.
+- Enriched payment verification audit entries with previous/new status, transaction identifiers, verifier role/time, rejection reason, and allocation total.
+- Enriched pending amount-correction audit entries with payment ID, old/new amounts, correction reason, actor role, and timestamp.
+- No database schema changes; existing append-only audit records and payment allocations are preserved.

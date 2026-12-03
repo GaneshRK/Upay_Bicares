@@ -1,0 +1,25 @@
+{% extends 'base.html' %}
+{% block title %}Team Dashboard | UPAY BICARES{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><div class="section-label">TEAM OPERATIONS</div><h2>Team Dashboard</h2><p class="muted">Overview of Collectors and collection activity within your assigned groups.</p></div>
+  <a class="btn btn-green" href="{% url 'super_collector_management' %}">Manage Team</a>
+</div>
+<div class="row g-3 mb-4">
+  <div class="col-md-4"><div class="stat"><span>Managed Collectors</span><strong>{{ managed_collectors }}</strong></div></div>
+  <div class="col-md-4"><div class="stat"><span>Active Collectors</span><strong>{{ active_collectors }}</strong></div></div>
+  <div class="col-md-4"><div class="stat"><span>Assigned Groups</span><strong>{{ groups|length }}</strong></div></div>
+</div>
+<div class="row g-3 mt-1 mb-4">
+  <div class="col-6 col-xl-3"><div class="stat"><span>Today's team collection</span><strong>₹{{ analytics_today_collection|floatformat:2 }}</strong></div></div>
+  <div class="col-6 col-xl-3"><div class="stat"><span>This month's collection</span><strong>₹{{ analytics_month_collection|floatformat:2 }}</strong></div></div>
+  <div class="col-6 col-xl-3"><div class="stat"><span>Pending verification</span><strong>{{ analytics_pending_count }} · ₹{{ analytics_pending_amount|floatformat:2 }}</strong></div></div>
+  <div class="col-6 col-xl-3"><div class="stat"><span>Overdue EMI balance</span><strong>₹{{ analytics_overdue_amount|floatformat:2 }}</strong></div></div>
+</div>
+<div class="panel mb-3"><h5>Your groups</h5><div class="d-flex flex-wrap gap-2">{% for group in groups %}<span class="badge bg-light text-dark p-2">{{ group.name }}</span>{% empty %}<p class="muted mb-0">No groups assigned. Contact Admin.</p>{% endfor %}</div></div>
+<div class="panel mb-3"><h5>Team collections · Last 7 days</h5>
+  {% for day in analytics_daily_rows %}<div class="list-row"><span><b>{{ day.day|date:'D, d M' }}</b><small>{{ day.count }} verified payment{{ day.count|pluralize }}</small></span><strong>₹{{ day.amount|floatformat:2 }}</strong></div>
+  {% empty %}<p class="muted mb-0">No verified collections during the last 7 days.</p>{% endfor %}
+</div>
+<div class="panel"><h5>Recent team activity</h5>{% for item in recent_activity %}<div class="list-row"><div><b>{{ item.action|cut:'SUPER_COLLECTOR_'|title }}</b><small>{{ item.created_at|date:'d M Y, H:i' }}</small></div><span class="small muted">{{ item.details.public_id|default:item.entity_id }}</span></div>{% empty %}<p class="muted mb-0">No recent team activity.</p>{% endfor %}</div>
+{% endblock %}

@@ -1,0 +1,33 @@
+{% extends 'base.html' %}
+{% block title %}Enter Payment Amount | UPAY BICARES{% endblock %}
+{% block content %}
+<div class="page-head customer-page-head">
+  <div>
+    <div class="section-label">CUSTOMER PORTAL</div>
+    <h2>Enter Payment Amount</h2>
+    <p class="muted">Choose the amount you want to pay. Review it before continuing.</p>
+  </div>
+  <span class="status">LN{{ loan.id|stringformat:'06d' }}</span>
+</div>
+<div class="row justify-content-center">
+  <div class="col-lg-7 col-xl-6">
+    <section class="panel">
+      <div class="small muted">CURRENT OUTSTANDING</div>
+      <div class="display-6 fw-bold mb-3">₹{{ outstanding_balance|floatformat:2 }}</div>
+      <form method="post" class="row g-3" novalidate>
+        {% csrf_token %}
+        <input type="hidden" name="checkout_token" value="{{ checkout_token }}">
+        <div class="col-12">
+          <label class="form-label" for="paymentAmount">Payment Amount (₹)</label>
+          <input class="form-control form-control-lg" id="paymentAmount" name="amount" type="number" inputmode="decimal" min="0.01" max="{{ outstanding_balance }}" step="0.01" placeholder="Enter amount" required autofocus>
+          <div class="form-text">Enter any amount greater than ₹0.00, up to your current outstanding balance.</div>
+        </div>
+        <div class="col-12">
+          <button class="btn btn-green btn-lg w-100" type="submit">Review Payment</button>
+        </div>
+      </form>
+      <a href="{% url 'customer_loans' %}" class="btn btn-link px-0 mt-2">Cancel and return to My Loans</a>
+    </section>
+  </div>
+</div>
+{% endblock %}

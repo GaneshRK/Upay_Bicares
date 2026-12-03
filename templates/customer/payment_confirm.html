@@ -1,0 +1,27 @@
+{% extends 'base.html' %}
+{% block title %}Confirm Payment | UPAY BICARES{% endblock %}
+{% block content %}
+<div class="page-head customer-page-head">
+  <div><div class="section-label">CUSTOMER PORTAL · PAYMENT REVIEW</div><h2>Confirm Your Payment</h2><p class="muted">Please check the amount before continuing to payment.</p></div>
+  <span class="status">LN{{ loan.id|stringformat:'06d' }}</span>
+</div>
+<div class="row justify-content-center"><div class="col-lg-7 col-xl-6">
+  <section class="panel">
+    <div class="small muted">YOU ARE ABOUT TO PAY</div>
+    <div class="display-4 fw-bold mb-3">₹{{ amount|floatformat:2 }}</div>
+    <div class="d-flex justify-content-between py-2 border-bottom"><span class="muted">Loan account</span><strong>LN{{ loan.id|stringformat:'06d' }}</strong></div>
+    <div class="d-flex justify-content-between py-2 border-bottom"><span class="muted">Principal amount</span><strong>₹{{ loan.principal|floatformat:2 }}</strong></div>
+    <div class="d-flex justify-content-between py-2 border-bottom"><span class="muted">Remaining balance</span><strong>₹{{ outstanding_balance|floatformat:2 }}</strong></div>
+    <div class="alert alert-info mt-3 small">Continue only if this is the amount you want to pay. The payment will remain pending until UPAY BICARES staff verifies the receipt.</div>
+    <form method="post" class="d-grid gap-2">
+      {% csrf_token %}
+      <input type="hidden" name="checkout_token" value="{{ checkout_token }}">
+      <input type="hidden" name="amount" value="{{ amount }}">
+      <input type="hidden" name="confirm_payment" value="yes">
+      <button class="btn btn-green btn-lg" type="submit">Yes, Confirm and Continue</button>
+    </form>
+    <a href="{% url 'customer_loan_payment' loan.id %}" class="btn btn-outline-secondary w-100 mt-2">Change Amount</a>
+    <a href="{% url 'customer_loans' %}" class="btn btn-link px-0 mt-2">Cancel and return to My Loans</a>
+  </section>
+</div></div>
+{% endblock %}

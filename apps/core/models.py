@@ -74,6 +74,8 @@ class LoanApplication(models.Model):
  proposed_interest_rate=models.DecimalField(max_digits=6,decimal_places=2,null=True,blank=True)
  proposed_duration=models.PositiveIntegerField(null=True,blank=True)
  proposed_frequency=models.CharField(max_length=10,choices=[('WEEKLY','Weekly'),('MONTHLY','Monthly')],blank=True)
+ proposed_installment_amount=models.DecimalField(max_digits=12,decimal_places=2,null=True,blank=True)
+ proposed_first_due_date=models.DateField(null=True,blank=True)
  last_reviewed_by=models.ForeignKey(User,null=True,blank=True,on_delete=models.SET_NULL,related_name='reviewed_applications')
  review_started_at=models.DateTimeField(null=True,blank=True)
  approved_at=models.DateTimeField(null=True,blank=True)
@@ -94,7 +96,7 @@ class Loan(models.Model):
  customer=models.ForeignKey(User,on_delete=models.PROTECT,related_name='loans'); application=models.OneToOneField(LoanApplication,on_delete=models.PROTECT,null=True,blank=True)
  principal=models.DecimalField(max_digits=12,decimal_places=2); annual_rate=models.DecimalField(max_digits=6,decimal_places=2,default=12); interest_method=models.CharField(max_length=20,default='FLAT')
  total_interest=models.DecimalField(max_digits=12,decimal_places=2,default=0); total_payable=models.DecimalField(max_digits=12,decimal_places=2,default=0)
- duration=models.PositiveIntegerField(default=12); frequency=models.CharField(max_length=10,default='WEEKLY'); start_date=models.DateField(default=timezone.localdate); assigned_collector=models.ForeignKey(User,null=True,blank=True,on_delete=models.SET_NULL,related_name='assigned_loans'); status=models.CharField(max_length=12,choices=STATUS,default='ACTIVE')
+ duration=models.PositiveIntegerField(default=12); frequency=models.CharField(max_length=10,default='WEEKLY'); start_date=models.DateField(default=timezone.localdate); current_schedule_version=models.PositiveIntegerField(default=1); assigned_collector=models.ForeignKey(User,null=True,blank=True,on_delete=models.SET_NULL,related_name='assigned_loans'); status=models.CharField(max_length=12,choices=STATUS,default='ACTIVE')
  @property
  def paid_amount(self): return self.payments.filter(status='VERIFIED').aggregate(v=models.Sum('amount'))['v'] or Decimal('0.00')
  @property
@@ -115,17 +117,29 @@ class Loan(models.Model):
  def __str__(self): return f'LN{self.pk:06d}'
 
 class Installment(models.Model):
- loan=models.ForeignKey(Loan,on_delete=models.PROTECT,related_name='installments'); number=models.PositiveIntegerField(); due_date=models.DateField(); scheduled_amount=models.DecimalField(max_digits=12,decimal_places=2); principal_component=models.DecimalField(max_digits=12,decimal_places=2,default=0); interest_component=models.DecimalField(max_digits=12,decimal_places=2,default=0)
- class Meta: unique_together=[('loan','number')]; ordering=['due_date','number']
+ loan=models.ForeignKey(Loan,on_delete=models.PROTECT,related_name='installments'); number=models.PositiveIntegerField(); schedule_version=models.PositiveIntegerField(default=1); is_current=models.BooleanField(default=True, db_index=True); due_date=models.DateField(); scheduled_amount=models.DecimalField(max_digits=12,decimal_places=2); principal_component=models.DecimalField(max_digits=12,decimal_places=2,default=0); interest_component=models.DecimalField(max_digits=12,decimal_places=2,default=0)
+ class Meta: unique_together=[('loan','schedule_version','number')]; ordering=['due_date','number']
  @property
  def paid(self): return self.allocations.filter(payment__status='VERIFIED').aggregate(v=models.Sum('amount'))['v'] or Decimal('0.00')
  @property
  def outstanding(self): return max(Decimal('0.00'),self.scheduled_amount-self.paid)
  @property
  def status(self):
-  if self.outstanding==0:return 'Paid'
-  if self.paid:return 'Partially Paid'
-  return 'Overdue' if self.due_date<timezone.localdate() else ('Due' if self.due_date==timezone.localdate() else 'Upcoming')
+  # Closed loans retain their historical schedule but no longer show future
+  # installments as active collection obligations.
+  if self.loan.status == 'CLOSED':
+   return 'Closed'
+  # Status is based on the contractual due date and the verified allocation
+  # ledger. A partial payment never hides an overdue balance.
+  outstanding = self.outstanding
+  if outstanding <= 0:
+   return 'Paid'
+  today = timezone.localdate()
+  if self.due_date < today:
+   return 'Overdue (Partially Paid)' if self.paid > 0 else 'Overdue'
+  if self.due_date == today:
+   return 'Due (Partially Paid)' if self.paid > 0 else 'Due'
+  return 'Partially Paid' if self.paid > 0 else 'Upcoming'
  def save(self, *args, **kwargs):
   if self.pk and not self._state.adding:
    raise ValidationError('Installment schedule rows are immutable after creation.')
@@ -134,6 +148,8 @@ class Installment(models.Model):
   raise ValidationError('Installment schedule rows cannot be deleted.')
 
 class ActiveCollectorAssignment(models.Model):
+ # Legacy historical table retained for existing database records only.
+ # No current URL, view, form, service, or payment workflow uses this model.
  collector=models.ForeignKey(User,on_delete=models.PROTECT,related_name='receiving_assignments'); upi_id_snapshot=models.CharField(max_length=120,blank=True); started_at=models.DateTimeField(default=timezone.now); ended_at=models.DateTimeField(null=True,blank=True); changed_by=models.ForeignKey(User,null=True,on_delete=models.SET_NULL,related_name='receiver_changes'); note=models.CharField(max_length=250,blank=True)
  class Meta:
   constraints=[models.UniqueConstraint(models.Value(1),condition=models.Q(ended_at__isnull=True),name='one_active_receiving_collector')]
@@ -143,7 +159,7 @@ class ActiveCollectorAssignment(models.Model):
  def active(self): return self.ended_at is None
 
 class Payment(models.Model):
- STATUS=[('PENDING','Pending Verification'),('VERIFIED','Verified'),('REJECTED','Rejected'),('REVERSED','Reversed')]
+ STATUS=[('PENDING','Verification Pending'),('VERIFIED','Verified'),('REJECTED','Failed / Not received'),('REVERSED','Reversed / Refunded')]
  loan=models.ForeignKey(Loan,on_delete=models.PROTECT,related_name='payments'); customer=models.ForeignKey(User,on_delete=models.PROTECT,related_name='payments'); receiving_collector=models.ForeignKey(User,null=True,blank=True,on_delete=models.PROTECT,related_name='received_payments'); receiving_upi_id=models.CharField(max_length=120,blank=True)
  amount=models.DecimalField(max_digits=12,decimal_places=2); method=models.CharField(max_length=20,choices=[('CASH','Cash'),('UPI','UPI'),('BANK','Bank Transfer'),('OTHER','Other')],default='CASH'); reference=models.CharField(max_length=120,blank=True); status=models.CharField(max_length=12,choices=STATUS,default='PENDING'); notes=models.TextField(blank=True)
  recorded_by=models.ForeignKey(User,null=True,on_delete=models.SET_NULL,related_name='recorded_payments'); verified_by=models.ForeignKey(User,null=True,blank=True,on_delete=models.SET_NULL,related_name='verified_payments'); created_at=models.DateTimeField(auto_now_add=True); verified_at=models.DateTimeField(null=True,blank=True)
@@ -169,11 +185,25 @@ class PaymentAllocation(models.Model):
  def save(self, *args, **kwargs):
   if self.pk and not self._state.adding:
    raise ValidationError('Payment allocations are immutable after creation.')
-  if self.payment_id and self.payment.allocations.exists():
-   # One allocation row per payment/installment pair; the service may create
-   # several rows for one payment only when it spans multiple installments.
-   if self.payment.allocations.filter(installment_id=self.installment_id).exists():
-    raise ValidationError('This payment has already been allocated to this installment.')
+  if not self.payment_id or not self.installment_id:
+   raise ValidationError('A payment and installment are required for allocation.')
+  if self.amount is None or not self.amount.is_finite() or self.amount <= 0:
+   raise ValidationError('Allocation amount must be greater than zero.')
+  payment = Payment.objects.get(pk=self.payment_id)
+  installment = Installment.objects.get(pk=self.installment_id)
+  if payment.status != 'VERIFIED':
+   raise ValidationError('Only verified payments can be allocated.')
+  if payment.loan_id != installment.loan_id:
+   raise ValidationError('Payment and installment must belong to the same loan.')
+  if payment.allocations.filter(installment_id=self.installment_id, installment__is_current=True).exists():
+   raise ValidationError('This payment has already been allocated to this installment.')
+  from django.db.models import Sum
+  payment_allocated = payment.allocations.filter(installment__is_current=True).aggregate(v=Sum('amount'))['v'] or Decimal('0.00')
+  if payment_allocated + self.amount > payment.amount:
+   raise ValidationError('Allocation total cannot exceed the payment amount.')
+  installment_allocated = installment.allocations.filter(payment__status='VERIFIED', installment__is_current=True).aggregate(v=Sum('amount'))['v'] or Decimal('0.00')
+  if installment_allocated + self.amount > installment.scheduled_amount:
+   raise ValidationError('Allocation cannot exceed the installment outstanding amount.')
   super().save(*args, **kwargs)
  def delete(self, *args, **kwargs):
   raise ValidationError('Payment allocations cannot be deleted.')
@@ -200,7 +230,7 @@ class CollectorLoanPermission(models.Model):
     can_edit_applications = models.BooleanField(default=True)
     can_approve_applications = models.BooleanField(default=True)
     can_reject_applications = models.BooleanField(default=True)
-    can_modify_terms = models.BooleanField(default=True)
+    can_modify_terms = models.BooleanField(default=False)
     can_activate_loans = models.BooleanField(default=False)
     can_verify_payments = models.BooleanField(default=False)
     updated_at = models.DateTimeField(auto_now=True)

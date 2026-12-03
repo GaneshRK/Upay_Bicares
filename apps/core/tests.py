@@ -2,15 +2,47 @@ from decimal import Decimal
 from datetime import timedelta
 
 from django.core.exceptions import ValidationError
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.db.models import Sum
 from django.urls import reverse
 from django.utils import timezone
 
-from .forms import PaymentForm, CashCollectionForm
-from .models import ActiveCollectorAssignment, AuditLog, CollectorGroup, CollectorLoanPermission, Installment, Loan, LoanApplication, Notification, Payment, User
-from .services import allocate_payment, next_payment_amount
+from .forms import PaymentForm, CashCollectionForm, CollectorCreationForm
+from .models import ActiveCollectorAssignment, AuditLog, CollectorGroup, CollectorLoanPermission, Installment, Loan, LoanApplication, Notification, Payment, PaymentAllocation, SystemConfiguration, User
+from .services import allocate_payment, next_payment_amount, sync_loan_repayment_status
 from .storage import PrivateDocumentStorage
+
+
+class ExplicitLoanEditPermissionTests(TestCase):
+    def test_loan_edit_permission_requires_an_explicit_admin_audit_grant(self):
+        collector = User.objects.create_user(
+            username='loan-editor@example.test', email='loan-editor@example.test',
+            password='StrongCollectorPass!234', role='COLLECTOR',
+        )
+        admin_user = User.objects.create_superuser(
+            username='permission-admin@example.test', email='permission-admin@example.test',
+            password='StrongAdminPass!234',
+        )
+        permission = CollectorLoanPermission.objects.create(collector=collector, can_modify_terms=True)
+        from apps.core.views import _collector_permission_state
+
+        # A legacy/default permission row is not enough to authorize loan edits.
+        self.assertFalse(_collector_permission_state(collector)['can_modify_terms'])
+        AuditLog.objects.create(
+            actor=admin_user, action='COLLECTOR_ACCESS_PERMISSIONS_UPDATED',
+            entity='CollectorLoanPermission', entity_id=str(permission.pk),
+            details={'collector_id': collector.pk, 'can_modify_terms': True},
+        )
+        self.assertTrue(_collector_permission_state(collector)['can_modify_terms'])
+
+        member = User.objects.create_user(
+            username='loan-editor-member@example.test', email='loan-editor-member@example.test',
+            password='StrongMemberPass!234', role='COLLECTOR',
+        )
+        group = CollectorGroup.objects.create(name='Loan Editors Group')
+        group.members.add(collector, member)
+        from apps.core.views import _collector_loan_edit_scope_ids
+        self.assertEqual(_collector_loan_edit_scope_ids(collector), {collector.pk, member.pk})
 
 
 class PaymentAccessAndIntegrityTests(TestCase):
@@ -220,74 +252,130 @@ class NextPaymentAmountTests(TestCase):
         self.assertEqual(next_payment_amount(self.loan), Decimal('356.00'))
 
 
-class CustomerUpiIntentFlowTests(TestCase):
+@override_settings(DUMMY_CHECKOUT_ENABLED=True)
+class CustomerDummyCheckoutTests(TestCase):
     def setUp(self):
-        from .models import ActiveCollectorAssignment
         self.customer = User.objects.create_user(
-            username='upi-customer@example.test', email='upi-customer@example.test',
+            username='dummy-customer@example.test', email='dummy-customer@example.test',
             password='StrongCustomerPass!234', role='CUSTOMER',
         )
-        self.collector = User.objects.create_user(
-            username='upi-collector@example.test', email='upi-collector@example.test',
-            password='StrongCollectorPass!234', role='COLLECTOR',
-            first_name='Receiving', last_name='Collector', upi_id='receiver@upi', upi_approved=True,
+        self.other_customer = User.objects.create_user(
+            username='dummy-other@example.test', email='dummy-other@example.test',
+            password='StrongOtherPass!234', role='CUSTOMER',
         )
         self.loan = Loan.objects.create(
             customer=self.customer, principal=Decimal('1000.00'),
             annual_rate=Decimal('12.00'), total_interest=Decimal('100.00'),
             total_payable=Decimal('1100.00'), duration=2, frequency='MONTHLY',
         )
-        self.assignment = ActiveCollectorAssignment.objects.create(
-            collector=self.collector, upi_id_snapshot='receiver@upi',
+        Installment.objects.create(
+            loan=self.loan, number=1, due_date=timezone.localdate(),
+            scheduled_amount=Decimal('550.00'),
         )
-        self.client.login(username='upi-customer@example.test', password='StrongCustomerPass!234')
+        Installment.objects.create(
+            loan=self.loan, number=2, due_date=timezone.localdate() + timedelta(days=30),
+            scheduled_amount=Decimal('550.00'),
+        )
+        self.client.force_login(self.customer)
         self.url = reverse('customer_loan_payment', args=[self.loan.pk])
 
-    def test_first_step_shows_confirmation_and_does_not_create_payment(self):
-        response = self.client.post(self.url, {'amount': '428.00'})
+    def _create_checkout(self, amount='428.00'):
+        page = self.client.get(self.url)
+        self.assertEqual(page.status_code, 200)
+        payload = {'checkout_token': page.context['checkout_token'], 'amount': amount}
+        review = self.client.post(self.url, payload)
+        self.assertEqual(review.status_code, 200)
+        self.assertTemplateUsed(review, 'customer/payment_confirm.html')
+        return self.client.post(self.url, {**payload, 'confirm_payment': 'yes'})
+
+    def test_amount_entry_page_does_not_require_collector_upi(self):
+        response = self.client.get(self.url)
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, 'Confirm your payment')
-        self.assertContains(response, 'receiver@upi')
-        self.assertContains(response, 'upi://pay?')
-        # UPI apps differ in how they parse '+' in query values; use %20 for spaces.
-        self.assertContains(response, 'pn=Receiving%20Collector')
-        self.assertContains(response, 'tn=UPAY%20loan%20LN')
-        self.assertNotContains(response, 'Receiving+Collector')
+        self.assertContains(response, 'Enter Payment Amount')
+        self.assertContains(response, 'Review Payment')
+        self.assertNotContains(response, 'receiver@upi')
         self.assertEqual(Payment.objects.count(), 0)
 
-    def test_return_submission_allows_missing_utr_and_keeps_payment_pending(self):
-        from django.core import signing
-        response = self.client.post(self.url, {'amount': '428.00'})
-        token = response.context['intent_token']
-        response = self.client.post(self.url, {
-            'intent_token': token,
-            'amount_paid': '428.00',
-            'reference': '',
-        })
-        self.assertRedirects(response, reverse('customer_loans'))
+    def test_valid_amount_creates_pending_attempt_and_redirects_to_checkout(self):
+        response = self._create_checkout('428.00')
         payment = Payment.objects.get()
+        self.assertRedirects(response, reverse('dummy_checkout', args=[payment.pk]))
         self.assertEqual(payment.status, 'PENDING')
-        self.assertEqual(payment.reference, '')
         self.assertEqual(payment.amount, Decimal('428.00'))
-        self.assertEqual(payment.receiving_collector, self.collector)
-        self.assertEqual(payment.receiving_upi_id, 'receiver@upi')
+        self.assertEqual(payment.method, 'OTHER')
+        self.assertTrue(payment.reference.startswith('DUMMY-'))
+        self.assertIn('TEST ONLY', payment.notes)
 
-    def test_same_signed_intent_cannot_be_submitted_twice(self):
-        response = self.client.post(self.url, {'amount': '428.00'})
-        token = response.context['intent_token']
-        payload = {'intent_token': token, 'amount_paid': '428.00', 'reference': ''}
-        self.client.post(self.url, payload)
-        self.client.post(self.url, payload)
-        self.assertEqual(Payment.objects.count(), 1)
-
-    def test_returned_amount_cannot_exceed_remaining_loan_balance(self):
-        response = self.client.post(self.url, {'amount': '428.00'})
-        token = response.context['intent_token']
-        response = self.client.post(self.url, {
-            'intent_token': token, 'amount_paid': '1100.01', 'reference': '',
-        })
-        self.assertRedirects(response, reverse('customer_loans'))
+    def test_zero_negative_and_over_balance_amounts_are_rejected(self):
+        for amount in ('0', '-1', '1100.01'):
+            page = self.client.get(self.url)
+            response = self.client.post(self.url, {'checkout_token': page.context['checkout_token'], 'amount': amount})
+            self.assertRedirects(response, self.url)
         self.assertEqual(Payment.objects.count(), 0)
+
+    def test_simulated_success_remains_pending_and_does_not_reduce_balance(self):
+        self._create_checkout('428.00')
+        payment = Payment.objects.get()
+        response = self.client.post(reverse('dummy_checkout', args=[payment.pk]), {'result': 'success'})
+        self.assertRedirects(response, reverse('dummy_checkout_result', args=[payment.pk]))
+        payment.refresh_from_db()
+        self.loan.refresh_from_db()
+        self.assertEqual(payment.status, 'PENDING')
+        self.assertEqual(self.loan.balance, Decimal('1100.00'))
+        self.assertTrue(payment.notes.endswith('DUMMY_CHECKOUT_RESULT:SIMULATED_SUCCESS'))
+
+    def test_simulated_pending_remains_pending(self):
+        self._create_checkout('100.00')
+        payment = Payment.objects.get()
+        self.client.post(reverse('dummy_checkout', args=[payment.pk]), {'result': 'pending'})
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, 'PENDING')
+        self.assertIn('SIMULATED_PENDING', payment.notes)
+
+    def test_simulated_failure_is_rejected_and_does_not_reduce_balance(self):
+        self._create_checkout('100.00')
+        payment = Payment.objects.get()
+        self.client.post(reverse('dummy_checkout', args=[payment.pk]), {'result': 'failure'})
+        payment.refresh_from_db()
+        self.loan.refresh_from_db()
+        self.assertEqual(payment.status, 'REJECTED')
+        self.assertEqual(self.loan.balance, Decimal('1100.00'))
+
+    def test_checkout_result_cannot_be_changed_or_replayed(self):
+        self._create_checkout('100.00')
+        payment = Payment.objects.get()
+        checkout_url = reverse('dummy_checkout', args=[payment.pk])
+        self.client.post(checkout_url, {'result': 'success'})
+        response = self.client.post(checkout_url, {'result': 'failure'})
+        self.assertRedirects(response, reverse('dummy_checkout_result', args=[payment.pk]))
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, 'PENDING')
+        self.assertIn('SIMULATED_SUCCESS', payment.notes)
+        self.assertNotIn('SIMULATED_FAILURE', payment.notes)
+
+    def test_customer_cannot_open_another_customers_checkout(self):
+        self._create_checkout('100.00')
+        payment = Payment.objects.get()
+        self.client.force_login(self.other_customer)
+        response = self.client.get(reverse('dummy_checkout', args=[payment.pk]))
+        self.assertEqual(response.status_code, 404)
+
+    def test_amount_requires_explicit_confirmation_and_duplicate_confirmation_reuses_attempt(self):
+        page = self.client.get(self.url)
+        payload = {'checkout_token': page.context['checkout_token'], 'amount': '100.00'}
+        review = self.client.post(self.url, payload)
+        self.assertEqual(review.status_code, 200)
+        self.assertEqual(Payment.objects.count(), 0)
+        confirmed_payload = {**payload, 'confirm_payment': 'yes'}
+        first = self.client.post(self.url, confirmed_payload)
+        second = self.client.post(self.url, confirmed_payload)
+        self.assertEqual(Payment.objects.count(), 1)
+        self.assertEqual(first.url, second.url)
+
+    def test_customer_portal_pay_now_is_not_dependent_on_active_collector(self):
+        response = self.client.get(reverse('customer_loans'))
+        self.assertContains(response, 'Pay Now')
+        self.assertNotContains(response, 'Online payment is temporarily unavailable')
 
 
 class SupervisingCollectorAndPaymentVerificationTests(TestCase):
@@ -637,12 +725,47 @@ class CrossRoleWorkflowIntegrationTests(TestCase):
             assigned_collector=self.other_collector,
         )
 
-    def test_customer_can_view_own_statement_but_not_another_customers(self):
+    def test_customer_cannot_access_detailed_loan_statement_or_pdf(self):
         self.client.force_login(self.customer)
         own = self.client.get(reverse('loan_statement', args=[self.team_loan.pk]))
+        own_pdf = self.client.get(reverse('loan_statement', args=[self.team_loan.pk]) + '?format=pdf')
         other = self.client.get(reverse('loan_statement', args=[self.outside_loan.pk]))
-        self.assertEqual(own.status_code, 200)
+        self.assertEqual(own.status_code, 403)
+        self.assertEqual(own_pdf.status_code, 403)
         self.assertEqual(other.status_code, 403)
+
+    def test_customer_my_loans_shows_only_allowed_loan_summary_fields(self):
+        weekly_loan = Loan.objects.create(
+            customer=self.customer, principal=Decimal('2000.00'),
+            annual_rate=Decimal('12.00'), total_interest=Decimal('200.00'),
+            total_payable=Decimal('2200.00'), duration=12, frequency='WEEKLY',
+        )
+        Installment.objects.create(
+            loan=weekly_loan, number=1, due_date=timezone.localdate() + timedelta(days=7),
+            scheduled_amount=Decimal('175.00'),
+        )
+        self.client.force_login(self.customer)
+        response = self.client.get(reverse('customer_loans'))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Principal Amount')
+        self.assertContains(response, 'Weekly Installment Amount')
+        self.assertContains(response, 'Current Outstanding')
+        self.assertContains(response, 'Pay Now')
+        for forbidden in ('Total repayment', 'Total Payable', 'Interest Amount', 'Interest Rate',
+                          'Upcoming Installment', 'Paid Installment', 'Recent payment history',
+                          'View repayment schedule', 'View account statement', 'Download PDF',
+                          'Active Collector', 'Personal UPI'):
+            self.assertNotContains(response, forbidden)
+
+    def test_customer_dashboard_does_not_show_paid_or_total_balance_aggregates(self):
+        self.client.force_login(self.customer)
+        response = self.client.get(reverse('dashboard'))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Principal Amount')
+        self.assertContains(response, 'Current Outstanding')
+        self.assertNotContains(response, 'Total Paid')
+        self.assertNotContains(response, 'Remaining Balance')
+        self.assertNotContains(response, 'Total repayment')
 
     def test_supervisor_can_view_group_member_statement(self):
         self.client.force_login(self.collector)
@@ -841,3 +964,364 @@ class ApprovalSanctionAndPaymentVerificationRegressionTests(TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertEqual(application.status, 'ACTIVE')
         self.assertTrue(Loan.objects.filter(application=application).exists())
+
+
+class PaymentAllocationLedgerTests(TestCase):
+    def setUp(self):
+        self.customer = User.objects.create_user(
+            username='allocation-customer@example.test',
+            email='allocation-customer@example.test',
+            password='StrongCustomerPass!234', role='CUSTOMER',
+        )
+        self.staff = User.objects.create_user(
+            username='allocation-admin@example.test',
+            email='allocation-admin@example.test',
+            password='StrongAdminPass!234', role='ADMIN',
+        )
+        self.loan = Loan.objects.create(
+            customer=self.customer, principal=Decimal('3000.00'),
+            annual_rate=Decimal('0.00'), total_interest=Decimal('0.00'),
+            total_payable=Decimal('3000.00'), duration=3, frequency='WEEKLY',
+        )
+        self.installments = [
+            Installment.objects.create(
+                loan=self.loan, number=n,
+                due_date=self.loan.start_date + timedelta(days=7 * (n - 1)),
+                scheduled_amount=Decimal('1000.00'),
+            )
+            for n in range(1, 4)
+        ]
+
+    def make_payment(self, amount, status='VERIFIED'):
+        return Payment.objects.create(
+            loan=self.loan, customer=self.customer, amount=Decimal(amount),
+            method='CASH', status=status, verified_by=self.staff if status == 'VERIFIED' else None,
+        )
+
+    def test_partial_payment_leaves_remaining_installment_outstanding(self):
+        payment = self.make_payment('400.00')
+        rows = allocate_payment(payment)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].amount, Decimal('400.00'))
+        self.assertEqual(self.installments[0].outstanding, Decimal('600.00'))
+        self.assertEqual(self.loan.balance, Decimal('2600.00'))
+
+    def test_excess_payment_spills_across_following_installments(self):
+        payment = self.make_payment('2500.00')
+        rows = allocate_payment(payment)
+        self.assertEqual([row.amount for row in rows], [
+            Decimal('1000.00'), Decimal('1000.00'), Decimal('500.00')
+        ])
+        self.assertEqual([item.outstanding for item in self.installments], [
+            Decimal('0.00'), Decimal('0.00'), Decimal('500.00')
+        ])
+
+    def test_pending_payment_cannot_be_allocated(self):
+        payment = self.make_payment('100.00', status='PENDING')
+        with self.assertRaises(ValidationError):
+            allocate_payment(payment)
+        self.assertEqual(payment.allocations.count(), 0)
+
+    def test_same_payment_cannot_be_allocated_twice(self):
+        payment = self.make_payment('100.00')
+        allocate_payment(payment)
+        with self.assertRaises(ValidationError):
+            allocate_payment(payment)
+        self.assertEqual(payment.allocations.count(), 1)
+
+    def test_allocation_cannot_exceed_installment_balance(self):
+        payment = self.make_payment('1200.00')
+        with self.assertRaises(ValidationError):
+            PaymentAllocation.objects.create(
+                payment=payment, installment=self.installments[0],
+                amount=Decimal('1200.00'),
+            )
+        self.assertEqual(payment.allocations.count(), 0)
+
+    def test_allocation_cannot_cross_loan_boundaries(self):
+        other_loan = Loan.objects.create(
+            customer=self.customer, principal=Decimal('100.00'),
+            total_payable=Decimal('100.00'), duration=1,
+        )
+        other_installment = Installment.objects.create(
+            loan=other_loan, number=1, due_date=other_loan.start_date,
+            scheduled_amount=Decimal('100.00'),
+        )
+        payment = self.make_payment('50.00')
+        with self.assertRaises(ValidationError):
+            PaymentAllocation.objects.create(
+                payment=payment, installment=other_installment,
+                amount=Decimal('50.00'),
+            )
+
+    def test_insufficient_schedule_rolls_back_every_allocation(self):
+        payment = self.make_payment('3500.00')
+        with self.assertRaises(ValidationError):
+            allocate_payment(payment)
+        self.assertEqual(payment.allocations.count(), 0)
+
+    def test_allocation_creates_audit_record_with_split(self):
+        payment = self.make_payment('1500.00')
+        allocate_payment(payment)
+        entry = AuditLog.objects.get(action='PAYMENT_ALLOCATED', entity_id=str(payment.pk))
+        self.assertEqual(entry.details['allocated_total'], '1500.00')
+        self.assertEqual(len(entry.details['allocations']), 2)
+
+
+
+class CollectorPaymentRoutingRetirementTests(TestCase):
+    def test_collector_creation_form_has_no_personal_upi_or_receiver_switch_fields(self):
+        form = CollectorCreationForm()
+        self.assertNotIn('upi_id', form.fields)
+        self.assertNotIn('can_switch_receiver', form.fields)
+        self.assertNotIn('is_supervisor', form.fields)
+
+    def test_legacy_collector_upi_and_active_assignment_routes_are_removed(self):
+        response = self.client.get('/collector/upi-profile/')
+        self.assertEqual(response.status_code, 404)
+        response = self.client.get('/management/active-collector/')
+        self.assertEqual(response.status_code, 404)
+
+    def test_legacy_active_assignment_history_model_remains_available_for_existing_records(self):
+        collector = User.objects.create_user(
+            username='legacy-collector@example.test',
+            email='legacy-collector@example.test',
+            password='StrongLegacyPass!234',
+            role='COLLECTOR',
+            upi_id='legacy@bank',
+            upi_approved=True,
+        )
+        assignment = ActiveCollectorAssignment.objects.create(
+            collector=collector,
+            upi_id_snapshot='legacy@bank',
+            note='Historical record retained during routing retirement',
+        )
+        self.assertTrue(ActiveCollectorAssignment.objects.filter(pk=assignment.pk).exists())
+        self.assertEqual(assignment.upi_id_snapshot, 'legacy@bank')
+
+
+class SuperCollectorManagementTests(TestCase):
+    def setUp(self):
+        self.super_collector = User.objects.create_user(
+            username='super-team@example.test', email='super-team@example.test',
+            password='StrongSuperTeamPass!234', role='COLLECTOR', is_supervisor=True,
+        )
+        self.member = User.objects.create_user(
+            username='team-member@example.test', email='team-member@example.test',
+            password='StrongMemberPass!234', role='COLLECTOR',
+        )
+        self.outsider = User.objects.create_user(
+            username='team-outsider@example.test', email='team-outsider@example.test',
+            password='StrongOutsiderPass!234', role='COLLECTOR',
+        )
+        self.group = CollectorGroup.objects.create(name='Super Team')
+        self.group.members.add(self.super_collector, self.member)
+
+    def test_super_collector_dashboard_uses_separate_portal(self):
+        self.client.force_login(self.super_collector)
+        response = self.client.get(reverse('dashboard'))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Team Dashboard')
+
+    def test_super_collector_can_manage_only_group_members(self):
+        self.client.force_login(self.super_collector)
+        response = self.client.get(reverse('super_collector_management'))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, self.member.public_id)
+        self.assertNotIn(self.outsider, list(response.context['collectors']))
+        denied = self.client.post(reverse('super_collector_member_status', args=[self.outsider.pk]), {'active': 'no'})
+        self.assertEqual(denied.status_code, 404)
+        self.member.refresh_from_db()
+        self.assertTrue(self.member.is_active)
+
+    def test_only_admin_can_change_collector_permissions(self):
+        self.client.force_login(self.super_collector)
+        response = self.client.post(reverse('super_collector_member_permissions', args=[self.member.pk]), {
+            'can_view_customers': 'on', 'can_view_assigned_accounts': 'on',
+        })
+        self.assertEqual(response.status_code, 403)
+        from apps.core.views import _collector_permission_state
+        state = _collector_permission_state(self.member)
+        self.assertFalse(state['can_modify_terms'])
+        self.assertFalse(AuditLog.objects.filter(action='SUPER_COLLECTOR_DELEGATED_PERMISSIONS_UPDATED', actor=self.super_collector).exists())
+
+    def test_super_collector_can_add_and_remove_normal_collectors_from_owned_group(self):
+        self.client.force_login(self.super_collector)
+        response = self.client.post(reverse('super_collector_management'), {
+            'action': 'add_member', 'group_id': self.group.pk, 'collector_id': self.outsider.pk,
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(self.group.members.filter(pk=self.outsider.pk).exists())
+        response = self.client.post(reverse('super_collector_management'), {
+            'action': 'remove_member', 'group_id': self.group.pk, 'collector_id': self.outsider.pk,
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(self.group.members.filter(pk=self.outsider.pk).exists())
+
+    def test_normal_collector_cannot_open_super_collector_management(self):
+        self.client.force_login(self.member)
+        response = self.client.get(reverse('super_collector_management'))
+        self.assertEqual(response.status_code, 403)
+
+
+class Stage5RepaymentStatusTests(TestCase):
+    def setUp(self):
+        self.customer = User.objects.create_user(
+            username='stage5-customer@example.test', email='stage5-customer@example.test',
+            password='StrongCustomerPass!234', role='CUSTOMER',
+        )
+        self.loan = Loan.objects.create(
+            customer=self.customer, principal=Decimal('100.00'),
+            annual_rate=Decimal('0.00'), total_interest=Decimal('0.00'),
+            total_payable=Decimal('100.00'), duration=2, frequency='WEEKLY',
+        )
+
+    def test_installment_status_changes_with_due_date_and_verified_partial_payment(self):
+        overdue = Installment.objects.create(
+            loan=self.loan, number=1, due_date=timezone.localdate() - timedelta(days=1),
+            scheduled_amount=Decimal('50.00'),
+        )
+        self.assertEqual(overdue.status, 'Overdue')
+        partial = Payment.objects.create(
+            loan=self.loan, customer=self.customer, amount=Decimal('20.00'),
+            method='CASH', status='VERIFIED',
+        )
+        allocate_payment(partial)
+        self.assertEqual(overdue.status, 'Overdue (Partially Paid)')
+        self.assertEqual(overdue.outstanding, Decimal('30.00'))
+
+    def test_due_and_upcoming_statuses_are_distinct(self):
+        due = Installment.objects.create(
+            loan=self.loan, number=1, due_date=timezone.localdate(),
+            scheduled_amount=Decimal('50.00'),
+        )
+        upcoming = Installment.objects.create(
+            loan=self.loan, number=2, due_date=timezone.localdate() + timedelta(days=7),
+            scheduled_amount=Decimal('50.00'),
+        )
+        self.assertEqual(due.status, 'Due')
+        self.assertEqual(upcoming.status, 'Upcoming')
+
+    def test_verified_full_settlement_marks_loan_completed(self):
+        Installment.objects.create(
+            loan=self.loan, number=1, due_date=timezone.localdate(),
+            scheduled_amount=Decimal('100.00'),
+        )
+        payment = Payment.objects.create(
+            loan=self.loan, customer=self.customer, amount=Decimal('100.00'),
+            method='CASH', status='VERIFIED',
+        )
+        allocate_payment(payment)
+        self.assertEqual(sync_loan_repayment_status(self.loan), 'COMPLETED')
+        self.loan.refresh_from_db()
+        self.assertEqual(self.loan.status, 'COMPLETED')
+
+    def test_pending_payment_does_not_complete_loan(self):
+        Payment.objects.create(
+            loan=self.loan, customer=self.customer, amount=Decimal('100.00'),
+            method='CASH', status='PENDING',
+        )
+        self.assertEqual(sync_loan_repayment_status(self.loan), 'ACTIVE')
+
+
+class Stage6DashboardAnalyticsTests(TestCase):
+    def setUp(self):
+        self.admin = User.objects.create_superuser(
+            username='stage6-admin@example.test',
+            email='stage6-admin@example.test',
+            password='StrongAdminPass!234',
+        )
+        self.customer = User.objects.create_user(
+            username='stage6-customer@example.test',
+            email='stage6-customer@example.test',
+            password='StrongCustomerPass!234',
+            role='CUSTOMER',
+        )
+        self.loan = Loan.objects.create(
+            customer=self.customer, principal=Decimal('100.00'),
+            annual_rate=Decimal('0.00'), total_interest=Decimal('20.00'),
+            total_payable=Decimal('120.00'), duration=2, frequency='WEEKLY',
+        )
+        Installment.objects.create(
+            loan=self.loan, number=1, due_date=timezone.localdate() + timedelta(days=7),
+            scheduled_amount=Decimal('60.00'),
+        )
+        Installment.objects.create(
+            loan=self.loan, number=2, due_date=timezone.localdate() + timedelta(days=14),
+            scheduled_amount=Decimal('60.00'),
+        )
+
+    def test_admin_dashboard_includes_financial_analytics(self):
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse('dashboard'))
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('analytics_month_collection', response.context)
+        self.assertIn('analytics_pending_amount', response.context)
+        self.assertIn('analytics_overdue_count', response.context)
+
+    def test_pending_payment_is_not_counted_as_collection(self):
+        Payment.objects.create(
+            loan=self.loan, customer=self.customer, amount=Decimal('25.00'),
+            method='CASH', status='PENDING',
+        )
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse('dashboard'))
+        self.assertEqual(response.context['analytics_today_collection'], Decimal('0.00'))
+        self.assertEqual(response.context['analytics_pending_amount'], Decimal('25.00'))
+
+
+class Stage7SearchAndPaginationTests(TestCase):
+    def setUp(self):
+        self.admin = User.objects.create_superuser(
+            username='stage7-admin@example.test', email='stage7-admin@example.test',
+            password='StrongAdminPass!234',
+        )
+        self.customer = User.objects.create_user(
+            username='stage7-customer@example.test', email='stage7-customer@example.test',
+            password='StrongCustomerPass!234', role='CUSTOMER',
+            first_name='Searchable', last_name='Customer',
+        )
+        self.loan = Loan.objects.create(
+            customer=self.customer, principal=Decimal('100.00'),
+            annual_rate=Decimal('0.00'), total_interest=Decimal('20.00'),
+            total_payable=Decimal('120.00'), duration=2, frequency='WEEKLY',
+        )
+
+    def test_payment_search_and_status_filter(self):
+        Payment.objects.create(
+            loan=self.loan, customer=self.customer, amount=Decimal('10.00'),
+            method='CASH', status='PENDING', reference='S7-REF-001',
+        )
+        Payment.objects.create(
+            loan=self.loan, customer=self.customer, amount=Decimal('20.00'),
+            method='UPI', status='REJECTED', reference='S7-REF-002',
+        )
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse('payments'), {'q':'S7-REF-001','status':'PENDING'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.context['payments']), 1)
+        self.assertEqual(response.context['payments'][0].reference, 'S7-REF-001')
+
+    def test_application_list_supports_status_search(self):
+        LoanApplication.objects.create(
+            customer=self.customer, applicant_name='Searchable Customer',
+            requested_amount=Decimal('100.00'), duration=8, frequency='WEEKLY',
+            status='SUBMITTED',
+        )
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse('applications'), {'q':'Searchable','status':'SUBMITTED'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.context['applications']), 1)
+
+    def test_customer_directory_is_paginated(self):
+        for index in range(27):
+            User.objects.create_user(
+                username=f'stage7-customer-{index}@example.test',
+                email=f'stage7-customer-{index}@example.test',
+                password='StrongCustomerPass!234', role='CUSTOMER',
+            )
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse('customers'))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context['page_obj'].paginator.count, 28)
+        self.assertEqual(len(response.context['customers']), 25)

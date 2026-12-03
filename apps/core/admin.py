@@ -2,7 +2,7 @@ from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin
 from .models import (
     User, CollectorGroup, LoanProduct, LoanApplication, Loan, Installment,
-    ActiveCollectorAssignment, Payment, PaymentAllocation, Notification,
+    Payment, PaymentAllocation, Notification,
     AuditLog, CollectorLoanPermission, ApplicationReviewNote,
     ApplicationRevision, CompanySettings,
 )
@@ -13,7 +13,7 @@ class CustomUserAdmin(UserAdmin):
     list_display = ('username', 'email', 'role', 'public_id', 'is_active')
     fieldsets = UserAdmin.fieldsets + (('UPAY profile', {
         'fields': ('role', 'public_id', 'phone', 'address', 'must_change_password',
-                  'is_supervisor', 'can_switch_receiver', 'upi_id', 'upi_approved')
+                  'is_supervisor')
     }),)
 
     def has_delete_permission(self, request, obj=None):
@@ -66,11 +66,6 @@ class PaymentAdmin(ImmutableRecordAdmin):
 @admin.register(PaymentAllocation)
 class PaymentAllocationAdmin(ImmutableRecordAdmin):
     list_display = ('payment', 'installment', 'amount')
-
-
-@admin.register(ActiveCollectorAssignment)
-class ActiveCollectorAssignmentAdmin(ImmutableRecordAdmin):
-    list_display = ('collector', 'upi_id_snapshot', 'started_at', 'ended_at', 'changed_by')
 
 
 @admin.register(AuditLog)

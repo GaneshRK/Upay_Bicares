@@ -1,45 +1,14 @@
-﻿# Python virtual environments
 .venv/
-venv/
-env/
-
-# Python cache
 __pycache__/
 *.py[cod]
-*.pyo
-
-# Environment variables and secrets
 .env
-.env.*
-!.env.example
-!.env.production.example
-
-# SQLite databases and database backups
 *.sqlite3
-*.sqlite
-*.db
-backups/
-*.dump
-
-# Uploaded files and private documents
 media/
-private_uploads/
-uploads/
-
-# Static build output
 staticfiles/
 
-# Logs
-*.log
-logs/
+private_uploads/
 
-# Local development
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db
-
-# Test and coverage output
-.pytest_cache/
-.coverage
-htmlcov/
+# Database backups contain confidential customer and financial information.
+backups/
+*.dump
+*.sqlite3

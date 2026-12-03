@@ -1,3 +1,11 @@
+## V12.8.2 – Versioned loan restructuring and FIFO payment reallocation
+
+See `V12_8_2_CHANGELOG_AND_SETUP.md` for the PostgreSQL upgrade steps and verification commands.
+
+# V12.8.1 update
+
+See `V12_8_1_CHANGELOG_AND_STEPS.md` for the live-loan form changes and operating steps.
+
 # UPAY BICARES – Loan & EMI Management Web Application
 
 Responsive Django application scaffold implementing the SRS's three roles: Customer, Collector and Super Admin. Supervising Collector is represented as staff permission flags, not a fourth role.
@@ -6,7 +14,7 @@ Responsive Django application scaffold implementing the SRS's three roles: Custo
 - Customer signup and email / Customer ID login
 - Customer dashboard, loan request and loan schedule view
 - Collector dashboard, customer directory and pending manual collection entry
-- Super Admin application assignment, full application review/notes/proposed terms/approval/activation, collector creation, payment verification, active receiving Collector, reports and audit log
+- Super Admin application assignment, full application review/notes/proposed terms/approval/activation, collector creation, payment verification, active payment-verification Collector, reports and audit log
 - Loan product configuration through Django Admin
 - Flat and reducing-balance loan calculation service
 - Weekly/monthly installment generation, partial payment allocation ledger
@@ -39,6 +47,9 @@ python manage.py runserver
 5. Open http://127.0.0.1:8000/ . Django Admin: http://127.0.0.1:8000/django-admin/ .
 
 A Django superuser is automatically assigned the `ADMIN` role.
+
+## V12.8.3 public website verification update
+The public home page now displays the business email (upaybicares@gmail.com), phone (+91 91501 94869), and the postal address transcribed from the user-provided TAN allotment letter. It includes About, loan information/pricing, and contact sections. Final loan interest, fees and total payable must be disclosed in the individual written offer; do not invent rates when no approved product terms are configured. See `V12_8_3_WEBSITE_VERIFICATION_UPDATE.md` for identity and PhonePe integration notes.
 
 ## Create demo roles and sample product
 After migrations, run:
@@ -89,17 +100,20 @@ This project does not include a committed `0001_initial.py`. Do not run `makemig
 
 ### Remaining production controls
 
-Before handling real customer data or money, add and test: payment-gateway integration with signed webhooks and idempotency keys; independent bank/UPI settlement reconciliation; malware scanning and retention policy for KYC files; PostgreSQL concurrency tests; rate limiting for login/password reset; SMTP/SMS delivery; database backup/restore drills; monitoring and alerting; legal/compliance review; and HTTPS/reverse-proxy configuration. The current app is an MVP and does not independently verify a UPI transfer from a customer-provided UTR.
+Before handling real customer data or money, add and test: independent bank/UPI settlement reconciliation; optional payment-provider integration if automated server-side confirmation is later required; malware scanning and retention policy for KYC files; PostgreSQL concurrency tests; rate limiting for login/password reset; SMTP/SMS delivery; database backup/restore drills; monitoring and alerting; legal/compliance review; and HTTPS/reverse-proxy configuration. The current app is an MVP and does not independently verify a UPI transfer from a customer-provided UTR.
 
-### Customer UPI payment flow (Task 11.2)
+### Customer UPI payment flow (Task 12.5)
 
-1. On My Loans, the customer enters the amount to pay and continues.
-2. The application displays a confirmation page with the amount, receiving Collector and approved UPI ID.
-3. The customer taps **Confirm & Open UPI App**. The page launches a standard `upi://pay` intent with the payee UPI ID, payee name, amount and INR currency.
-4. After completing payment, the customer returns to the browser (some UPI apps/devices require manually switching back), enters the amount actually paid and may optionally enter the UTR/reference.
-5. The application records a **Pending Verification** payment. It does not mark payment successful based on the app launch or browser return. Loan balances update only after an authorized person verifies the payment.
+1. Super Admin opens **System Settings** and configures the company's own active Merchant UPI ID / VPA and merchant display name. This VPA must be linked to the company's receiving bank account and approved for the company's collection activity by its bank/payment provider.
+2. Customer opens My Loans, enters the payment amount and continues.
+3. The application creates a signed, short-lived payment session and displays a dynamic UPI QR containing the company Merchant VPA, payee name, exact amount, INR currency and loan reference.
+4. For a second device, the customer scans the QR in any compatible UPI app. On the same phone, the customer copies the Merchant UPI ID, opens their preferred UPI app, chooses Pay to UPI ID, pastes the ID, confirms the payee and enters the amount.
+5. Customer returns to UPAY BICARES and submits the amount actually paid; UTR/reference is optional.
+6. UPAY BICARES creates one **Verification Pending** payment record. The pending record does not reduce the loan balance or allocate EMI. The existing authorized Collector/Admin payment workflow verifies the incoming credit and only then allocates the amount and enables the receipt.
 
-The UPI intent is signed and expires after 30 minutes. It binds the customer, loan, receiving Collector and UPI ID snapshot. A repeated submission of the same intent is rejected. UPI app deep-link behaviour and automatic return are controlled by the Android device and installed UPI app; automatic redirect/callback is not guaranteed. Production settlement confirmation requires an integrated payment provider and verified server-side webhook.
+The customer payment page intentionally does not launch `upi://pay` directly. Task 12.4's intent diagnostics showed that some apps could open the payment screen but still reject the transaction. QR scanning and manual UPI-ID entry avoid that app deep-link parameter/launch path. The QR is generated from the configured company Merchant VPA, not a Collector's personal UPI ID. Active Collector selection now assigns verification work only; it does not redirect customer funds. Duplicate signed-session submissions and duplicate non-empty UTR/reference values are rejected.
+
+**Important limitation:** this removes the app-side deep-link failure path; it cannot override a bank/UPI app's merchant-account restrictions or guarantee that every transaction will be accepted. The company's Merchant VPA must be live and permitted for these collections. A UPI QR or client-side submission is not proof of settlement; the existing manual verification step remains the financial control. No payment gateway has been added.
 
 
 ### Task 11.3 – Collector permissions and verification
@@ -114,7 +128,7 @@ For an existing database, back up the database and execute exactly one matching 
 
 - Collectors and Super Admins can open **Cash Collection**, select a customer, load that customer's active loans, and record the amount received in cash.
 - Collector loan/customer choices are restricted to their own assigned loans or their supervised Collector Group scope.
-- Cash records are created as **Pending Verification** and appear in the common Admin/Collector payment management list and the customer's loan payment history.
+- Cash records are created as **Verification Pending** and appear in the common Admin/Collector payment management list and the customer's loan payment history.
 - An authorized verifier confirms actual receipt. The existing immutable payment-allocation ledger then allocates the verified amount oldest-installment-first. The next payment amount and outstanding balance are recalculated from verified allocations; scheduled EMI rows are not edited.
 - No database migration is required for this task.
 

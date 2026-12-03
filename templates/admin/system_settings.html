@@ -24,9 +24,11 @@
         <h2 class="h5 mb-3"><i class="bi bi-wallet2 me-2 text-success"></i>Payment and notification options</h2>
         <div class="form-check form-switch mb-3"><input class="form-check-input" type="checkbox" name="allow_cash_payments" id="allow_cash_payments" {% if settings_values.allow_cash_payments %}checked{% endif %}><label class="form-check-label" for="allow_cash_payments">Allow cash payment recording</label></div>
         <div class="form-check form-switch mb-3"><input class="form-check-input" type="checkbox" name="allow_upi_payments" id="allow_upi_payments" {% if settings_values.allow_upi_payments %}checked{% endif %}><label class="form-check-label" for="allow_upi_payments">Allow UPI payment initiation</label></div>
+        <div class="alert alert-info small">UPI receiving destination is controlled by <strong>Payment Routing → Active Collector</strong>. Approve a Collector UPI ID in Collector Management, then select that Collector as Active.
+        </div>
         <div class="form-check form-switch mb-3"><input class="form-check-input" type="checkbox" name="in_app_notifications" id="in_app_notifications" {% if settings_values.in_app_notifications|default:True %}checked{% endif %}><label class="form-check-label" for="in_app_notifications">Enable in-app notifications</label></div>
         <div class="form-check form-switch"><input class="form-check-input" type="checkbox" name="email_notifications" id="email_notifications" {% if settings_values.email_notifications %}checked{% endif %}><label class="form-check-label" for="email_notifications">Enable email notification option</label></div>
-        <p class="form-text mt-2 mb-0">Email delivery still requires SMTP configuration. Payment switches are stored as operational controls; connect them to payment workflows before production use.</p>
+        <p class="form-text mt-2 mb-0">Email delivery still requires SMTP configuration. Customer payments use the selected Active Collector UPI ID. Confirm the VPA is active and approved by the account provider before enabling collections.</p>
       </div></section></div>
       <div class="col-12 col-xl-6"><section class="card border-0 shadow-sm rounded-4 h-100"><div class="card-body p-4">
         <h2 class="h5 mb-3"><i class="bi bi-cone-striped me-2 text-warning"></i>Maintenance mode</h2>
