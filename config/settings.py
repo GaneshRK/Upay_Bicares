@@ -5,7 +5,8 @@ BASE_DIR=Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR/'.env')
 SECRET_KEY = os.getenv('SECRET_KEY', 'dev-only-change-me')
 DEBUG = os.getenv('DEBUG', 'False').lower() == 'true'
-DUMMY_CHECKOUT_ENABLED = os.getenv('DUMMY_CHECKOUT_ENABLED', 'True' if DEBUG else 'False').lower() in ('1', 'true', 'yes')
+# The legacy dummy checkout is disabled in this build, regardless of environment variables.
+DUMMY_CHECKOUT_ENABLED = False
 if not DEBUG and SECRET_KEY in ('dev-only-change-me', 'replace-this-with-a-long-random-secret'):
     raise RuntimeError('Set a unique SECRET_KEY in the environment before running with DEBUG=False.')
 ALLOWED_HOSTS = [x.strip() for x in os.getenv('ALLOWED_HOSTS', '127.0.0.1,localhost').split(',') if x.strip()]
@@ -50,3 +51,5 @@ EMAIL_PORT=int(os.getenv('EMAIL_PORT','587'))
 EMAIL_HOST_USER=os.getenv('EMAIL_HOST_USER','')
 EMAIL_HOST_PASSWORD=os.getenv('EMAIL_HOST_PASSWORD','')
 EMAIL_USE_TLS=os.getenv('EMAIL_USE_TLS','True').lower() in ('1','true','yes')
+
+# Direct UPI Intent uses the receiving UPI ID configured in Admin System Settings.

@@ -1,0 +1,117 @@
+{% extends 'base.html' %}
+{% block title %}Razorpay Checkout | UPAY BICARES{% endblock %}
+{% block content %}
+<div class="page-head customer-page-head">
+  <div>
+    <div class="section-label">SECURE PAYMENT</div>
+    <h2>Complete Your Payment</h2>
+    <p class="muted">Pay securely using Razorpay. Your payment will be verified before your loan balance is updated.</p>
+  </div>
+  <span class="status">LN{{ loan.id|stringformat:'06d' }}</span>
+</div>
+<div class="row justify-content-center">
+  <div class="col-lg-7 col-xl-6">
+    <section class="panel">
+      <div class="small muted">AMOUNT TO PAY</div>
+      <div class="display-4 fw-bold mb-3">₹{{ amount|floatformat:2 }}</div>
+      <div class="d-flex justify-content-between py-2 border-bottom"><span class="muted">Loan account</span><strong>LN{{ loan.id|stringformat:'06d' }}</strong></div>
+      <div class="d-flex justify-content-between py-2 border-bottom"><span class="muted">Outstanding balance</span><strong>₹{{ loan.balance|floatformat:2 }}</strong></div>
+      <div id="paymentMessage" class="alert alert-info mt-3" role="status">Click below to open Razorpay's secure payment window.</div>
+      <form id="razorpayCsrfForm" class="d-none">{% csrf_token %}</form>
+      <button id="payNowButton" class="btn btn-green btn-lg w-100" type="button">Pay ₹{{ amount|floatformat:2 }} securely</button>
+      <a href="{% url 'customer_loans' %}" class="btn btn-link px-0 mt-2">Cancel and return to My Loans</a>
+    </section>
+  </div>
+</div>
+<script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+<script>
+(() => {
+  const button = document.getElementById('payNowButton');
+  const message = document.getElementById('paymentMessage');
+  const csrf = document.querySelector('#razorpayCsrfForm [name=csrfmiddlewaretoken]').value;
+  const amount = '{{ amount|floatformat:2 }}';
+  const loanId = '{{ loan.id }}';
+
+  function showMessage(text, type) {
+    message.className = 'alert alert-' + type + ' mt-3';
+    message.textContent = text;
+  }
+
+  button.addEventListener('click', async () => {
+    if (!window.Razorpay) {
+      showMessage('Razorpay Checkout could not load. Check your internet connection and try again.', 'danger');
+      return;
+    }
+    button.disabled = true;
+    showMessage('Creating your secure payment order…', 'info');
+    try {
+      const body = new URLSearchParams({loan_id: loanId, amount: amount});
+      const response = await fetch('{% url "razorpay_create_order" %}', {
+        method: 'POST',
+        headers: {'X-CSRFToken': csrf, 'Content-Type': 'application/x-www-form-urlencoded'},
+        body: body.toString(),
+        credentials: 'same-origin'
+      });
+      const order = await response.json();
+      if (!response.ok) throw new Error(order.error || 'Could not create payment order.');
+
+      const options = {
+        key: order.key_id,
+        amount: order.amount,
+        currency: order.currency,
+        name: 'UPAY BICARES',
+        description: 'Loan repayment · LN' + loanId,
+        order_id: order.order_id,
+        prefill: {
+          name: '{{ customer_name|escapejs }}',
+          email: '{{ customer_email|escapejs }}',
+          contact: '{{ customer_phone|escapejs }}'
+        },
+        theme: {color: '#16834a'},
+        handler: async function (result) {
+          showMessage('Payment received. Verifying securely with Razorpay…', 'info');
+          try {
+            const verifyBody = new URLSearchParams({
+              razorpay_payment_id: result.razorpay_payment_id,
+              razorpay_order_id: result.razorpay_order_id,
+              razorpay_signature: result.razorpay_signature
+            });
+            const verifyResponse = await fetch('{% url "razorpay_verify_payment" %}', {
+              method: 'POST',
+              headers: {'X-CSRFToken': csrf, 'Content-Type': 'application/x-www-form-urlencoded'},
+              body: verifyBody.toString(),
+              credentials: 'same-origin'
+            });
+            const verified = await verifyResponse.json();
+            if (!verifyResponse.ok || !verified.success) {
+              throw new Error(verified.error || verified.message || 'Payment verification is pending. Please contact support before retrying.');
+            }
+            showMessage(verified.message || 'Payment verified successfully.', 'success');
+            window.location.href = verified.redirect_url || '{% url "customer_loans" %}';
+          } catch (error) {
+            showMessage(error.message, 'danger');
+            button.disabled = false;
+          }
+        },
+        modal: {
+          ondismiss: function () {
+            showMessage('Checkout was closed. No successful payment was confirmed.', 'warning');
+            button.disabled = false;
+          }
+        }
+      };
+      const checkout = new Razorpay(options);
+      checkout.on('payment.failed', function (event) {
+        const reason = event.error && event.error.description ? event.error.description : 'Payment failed. Please try again.';
+        showMessage(reason, 'danger');
+        button.disabled = false;
+      });
+      checkout.open();
+    } catch (error) {
+      showMessage(error.message || 'Unable to start checkout.', 'danger');
+      button.disabled = false;
+    }
+  });
+})();
+</script>
+{% endblock %}

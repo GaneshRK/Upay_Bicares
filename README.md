@@ -10,6 +10,10 @@ See `V12_8_1_CHANGELOG_AND_STEPS.md` for the live-loan form changes and operatin
 
 Responsive Django application scaffold implementing the SRS's three roles: Customer, Collector and Super Admin. Supervising Collector is represented as staff permission flags, not a fourth role.
 
+## Current customer online payment flow — Direct UPI Intent
+
+The customer loan-repayment path now uses a direct `upi://pay` intent built from the receiving UPI ID configured in Admin → System Settings. Razorpay Checkout and its SDK are no longer used for new customer payments. Direct UPI is **not** an aggregator gateway and cannot send a trusted settlement callback to this website: payment records remain pending until an authorized Admin / Collector independently confirms bank credit. See `UPI_INTENT_DIRECT_PAYMENT.md` for setup, HTTPS Android testing and reconciliation instructions.
+
 ## Included
 - Customer signup and email / Customer ID login
 - Customer dashboard, loan request and loan schedule view
@@ -67,7 +71,7 @@ Demo credentials printed by the command: admin `admin@upay.local` / `UpayAdmin!2
 
 ## Important implementation boundaries before real deployment
 - This is a runnable MVP foundation, not a certified lending or production payment platform.
-- UPI gateway integration is deliberately not faked. The app records collections as pending and requires Super Admin verification. A UPI deep link or client redirect is not proof of settlement. Integrate an approved gateway with signed webhooks, idempotency and settlement reconciliation before accepting online payments.
+- Direct UPI Intent is available for customer repayments. It is not an aggregator gateway and does not provide trusted automatic settlement callbacks. Payments remain pending until an authorized Admin / Collector checks actual bank credit. Use an approved payment aggregator with signed webhooks and settlement reconciliation if automatic confirmation is required.
 - Email OTP, SMS, PDF receipts/exports, group UI, calendar, advanced filters, rate limiting and background reminders remain extension work. Customer profile editing, private KYC storage and permission-checked staff document viewing are included; configure compliance, retention, privacy and production-grade malware scanning before handling real KYC.
 - Admin may approve loan applications and verify manual collection records. Payment history is retained; use reversals with audit records rather than deleting successful transactions.
 - Set a strong `SECRET_KEY`, `DEBUG=False`, HTTPS, secure cookies, allowed hosts, database backups and production storage before deployment.
@@ -111,7 +115,7 @@ Before handling real customer data or money, add and test: independent bank/UPI 
 5. Customer returns to UPAY BICARES and submits the amount actually paid; UTR/reference is optional.
 6. UPAY BICARES creates one **Verification Pending** payment record. The pending record does not reduce the loan balance or allocate EMI. The existing authorized Collector/Admin payment workflow verifies the incoming credit and only then allocates the amount and enables the receipt.
 
-The customer payment page intentionally does not launch `upi://pay` directly. Task 12.4's intent diagnostics showed that some apps could open the payment screen but still reject the transaction. QR scanning and manual UPI-ID entry avoid that app deep-link parameter/launch path. The QR is generated from the configured company Merchant VPA, not a Collector's personal UPI ID. Active Collector selection now assigns verification work only; it does not redirect customer funds. Duplicate signed-session submissions and duplicate non-empty UTR/reference values are rejected.
+This build now launches a standard `upi://pay` intent from the customer checkout page. App compatibility varies by Android version, browser and UPI app; the intent only pre-fills payment details and does not prove settlement. See `UPI_INTENT_DIRECT_PAYMENT.md` for the current flow and its manual verification controls. The QR is generated from the configured company Merchant VPA, not a Collector's personal UPI ID. Active Collector selection now assigns verification work only; it does not redirect customer funds. Duplicate signed-session submissions and duplicate non-empty UTR/reference values are rejected.
 
 **Important limitation:** this removes the app-side deep-link failure path; it cannot override a bank/UPI app's merchant-account restrictions or guarantee that every transaction will be accepted. The company's Merchant VPA must be live and permitted for these collections. A UPI QR or client-side submission is not proof of settlement; the existing manual verification step remains the financial control. No payment gateway has been added.
 

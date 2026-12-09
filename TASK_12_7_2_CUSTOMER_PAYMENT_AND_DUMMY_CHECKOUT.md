@@ -1,3 +1,5 @@
+> **Superseded:** The customer dummy-checkout flow described below is not used by the current UPI Intent build. `DUMMY_CHECKOUT_ENABLED` now defaults to `False`. See `UPI_INTENT_DIRECT_PAYMENT.md` for the current direct-UPI flow; no simulated success is used.
+
 # Task 12.7.2 – Customer Payment Amount & Dummy Checkout
 
 ## Scope

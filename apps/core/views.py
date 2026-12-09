@@ -2,6 +2,7 @@ from decimal import Decimal
 from datetime import timedelta
 from io import BytesIO
 from django.shortcuts import render,redirect,get_object_or_404
+from django.urls import reverse
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import authenticate,login,logout
@@ -21,12 +22,16 @@ from django.views.decorators.http import require_POST
 from django.views.decorators.cache import never_cache
 from pathlib import Path
 from uuid import uuid4
+from urllib.parse import urlencode
 import re
 import mimetypes
+import logging
 from .models import *
 from .forms import *
 from .services import activate_loan,allocate_payment,next_payment_amount,overdue_installments,send_overdue_reminder,sync_loan_repayment_status
 from .repayment_math import build_installment_amounts, fifo_payment_allocations
+
+logger = logging.getLogger(__name__)
 
 
 class UPAYPasswordResetConfirmView(PasswordResetConfirmView):
@@ -374,22 +379,33 @@ def customer_loans(request):
  legacy_approved_applications = LoanApplication.objects.filter(
   customer=request.user, status='APPROVED'
  ).exclude(pk__in=Loan.objects.filter(application__isnull=False).values('application_id')).order_by('-approved_at')
+ config_data = SystemConfiguration.get_solo().data or {}
  return render(request, 'customer/loans.html', {
   'loan_cards': loan_cards,
   'legacy_approved_applications': legacy_approved_applications,
-  'payment_checkout_enabled': getattr(settings, 'DUMMY_CHECKOUT_ENABLED', False),
+  'payment_checkout_enabled': bool(config_data.get('allow_upi_payments', True) and re.fullmatch(r'[A-Za-z0-9._-]{2,256}@[A-Za-z0-9.-]{2,64}', (config_data.get('merchant_upi_id') or '').strip())),
  })
 
 @role_required('CUSTOMER')
 def customer_loan_payment(request, pk):
-    """Collect an amount, ask the customer to confirm it, then create a test payment."""
-    if not getattr(settings, 'DUMMY_CHECKOUT_ENABLED', False):
-        messages.error(request, 'Online checkout is temporarily unavailable. Please contact support.')
-        return redirect('customer_loans')
-
+    """Collect and confirm an amount, then create a pending direct-UPI intent."""
     loan = get_object_or_404(Loan, pk=pk, customer=request.user)
     if loan.status != 'ACTIVE' or loan.balance <= 0:
         messages.error(request, 'This loan has no outstanding balance.')
+        return redirect('customer_loans')
+
+    existing_pending = Payment.objects.filter(
+        loan=loan, customer=request.user, method='UPI', status='PENDING',
+        notes__contains='DIRECT_UPI_INTENT:',
+    ).order_by('-created_at').first()
+    if existing_pending:
+        return redirect('customer_upi_intent_checkout', pk=existing_pending.pk)
+
+    config_data = SystemConfiguration.get_solo().data or {}
+    merchant_upi_id = (config_data.get('merchant_upi_id') or '').strip()
+    upi_enabled = bool(config_data.get('allow_upi_payments', True))
+    if not upi_enabled or not re.fullmatch(r'[A-Za-z0-9._-]{2,256}@[A-Za-z0-9.-]{2,64}', merchant_upi_id):
+        messages.error(request, 'UPI payments are unavailable. Please contact support.')
         return redirect('customer_loans')
 
     if request.method == 'GET':
@@ -418,13 +434,6 @@ def customer_loan_payment(request, pk):
         messages.error(request, 'Payment amount cannot exceed the current outstanding balance.')
         return redirect('customer_loan_payment', pk=loan.pk)
 
-    marker = f'DUMMY_CHECKOUT_TOKEN:{raw_token}'
-    existing = Payment.objects.filter(notes__contains=marker).first()
-    if existing:
-        return redirect('dummy_checkout', pk=existing.pk)
-
-    # First submission is only a review step. No payment row is created until
-    # the customer explicitly confirms the amount on the next screen.
     if request.POST.get('confirm_payment') != 'yes':
         return render(request, 'customer/payment_confirm.html', {
             'loan': loan,
@@ -433,37 +442,123 @@ def customer_loan_payment(request, pk):
             'checkout_token': raw_token,
         })
 
+    token_marker = f'UPI_INTENT_TOKEN:{raw_token}'
     with transaction.atomic():
         locked_loan = get_object_or_404(
             Loan.objects.select_for_update(), pk=pk, customer=request.user
         )
+        existing = Payment.objects.filter(customer=request.user, notes__contains=token_marker).first()
+        if existing:
+            return redirect('customer_upi_intent_checkout', pk=existing.pk)
         if locked_loan.status != 'ACTIVE' or amount > locked_loan.balance:
             messages.error(request, 'The loan balance changed. Review the payment amount again.')
             return redirect('customer_loan_payment', pk=locked_loan.pk)
-        existing = Payment.objects.filter(notes__contains=marker).first()
-        if existing:
-            return redirect('dummy_checkout', pk=existing.pk)
+        # Re-read routing settings immediately before creating the immutable payment snapshot.
+        config_data = SystemConfiguration.get_solo().data or {}
+        merchant_upi_id = (config_data.get('merchant_upi_id') or '').strip()
+        payee_name = (config_data.get('merchant_payee_name') or 'UPAY BICARES').strip() or 'UPAY BICARES'
+        if not config_data.get('allow_upi_payments', True) or not re.fullmatch(r'[A-Za-z0-9._-]{2,256}@[A-Za-z0-9.-]{2,64}', merchant_upi_id):
+            messages.error(request, 'UPI payment routing is not configured. Please contact support.')
+            return redirect('customer_loans')
+        payment_reference = f'UPAY{locked_loan.pk:06d}{uuid4().hex[:12].upper()}'
         payment = Payment.objects.create(
             loan=locked_loan,
             customer=request.user,
+            receiving_collector=locked_loan.assigned_collector,
+            receiving_upi_id=merchant_upi_id,
             amount=amount,
-            method='OTHER',
-            reference=f'DUMMY-{raw_token[:20].upper()}',
+            method='UPI',
+            reference=payment_reference,
             status='PENDING',
             notes=(
-                'DUMMY CHECKOUT TEST ONLY. No gateway transaction was performed. '
-                'Awaiting authorized payment verification. ' + marker
+                'DIRECT_UPI_INTENT: awaiting customer bank transfer and independent staff verification. '
+                + f'\nUPI_PAYEE_NAME:{payee_name}\n' + token_marker
             ),
             recorded_by=request.user,
         )
         AuditLog.objects.create(
             actor=request.user,
-            action='DUMMY_CHECKOUT_CREATED',
+            action='UPI_INTENT_PAYMENT_CREATED',
             entity='Payment',
             entity_id=payment.pk,
-            details={'loan_id': locked_loan.pk, 'amount': str(amount), 'mode': 'TEST_ONLY', 'customer_confirmed': True},
+            details={
+                'loan_id': locked_loan.pk,
+                'amount': str(amount),
+                'payment_reference': payment_reference,
+                'receiving_upi_id': merchant_upi_id,
+                'verification': 'MANUAL_BANK_CREDIT_CHECK_REQUIRED',
+            },
         )
-    return redirect('dummy_checkout', pk=payment.pk)
+        Notification.objects.create(
+            user=request.user,
+            title='UPI payment initiated',
+            message=f'UPI payment reference {payment_reference} for ₹{amount:.2f} is awaiting bank-credit verification.',
+        )
+    return redirect('customer_upi_intent_checkout', pk=payment.pk)
+
+
+@role_required('CUSTOMER')
+def customer_upi_intent_checkout(request, pk):
+    """Show the UPI deep link and accept a customer-submitted UTR; never auto-verify."""
+    payment = get_object_or_404(
+        Payment.objects.select_related('loan'),
+        pk=pk,
+        customer=request.user,
+        method='UPI',
+        notes__contains='DIRECT_UPI_INTENT:',
+    )
+    if request.method == 'POST':
+        if payment.status != 'PENDING':
+            messages.info(request, 'This payment has already been processed.')
+            return redirect('customer_loans')
+        utr = (request.POST.get('utr') or '').strip()
+        if utr and not re.fullmatch(r'[A-Za-z0-9/-]{6,64}', utr):
+            messages.error(request, 'Enter a valid UTR / bank reference (6–64 letters, numbers, / or -).')
+            return redirect('customer_upi_intent_checkout', pk=payment.pk)
+        with transaction.atomic():
+            locked_payment = Payment.objects.select_for_update().get(
+                pk=payment.pk, customer=request.user, method='UPI', status='PENDING'
+            )
+            if utr:
+                marker = f'UPI_UTR:{utr}'
+                if Payment.objects.filter(method='UPI', notes__contains=marker).exclude(pk=locked_payment.pk).exists():
+                    messages.error(request, 'This UTR has already been submitted. Contact support if you believe this is an error.')
+                    return redirect('customer_upi_intent_checkout', pk=locked_payment.pk)
+                locked_payment.notes = (locked_payment.notes + '\n' + marker).strip()
+            locked_payment.notes = (locked_payment.notes + '\nCustomer returned from UPI intent and submitted payment details; bank credit still requires staff verification.').strip()
+            locked_payment.save(update_fields=['notes'])
+            AuditLog.objects.create(
+                actor=request.user,
+                action='UPI_INTENT_CUSTOMER_RETURNED',
+                entity='Payment',
+                entity_id=locked_payment.pk,
+                details={'payment_reference': locked_payment.reference, 'utr_submitted': bool(utr), 'status': 'PENDING'},
+            )
+            Notification.objects.create(
+                user=request.user,
+                title='UPI payment submitted for verification',
+                message=f'Payment {locked_payment.payment_id} remains pending until UPAY staff confirms the bank credit.',
+            )
+        messages.success(request, 'Payment details submitted. Your loan balance will update only after UPAY staff verifies the bank credit.')
+        return redirect('customer_loans')
+
+    config_data = SystemConfiguration.get_solo().data or {}
+    configured_payee_name = (config_data.get('merchant_payee_name') or 'UPAY BICARES').strip() or 'UPAY BICARES'
+    payee_name = next((line.split(':', 1)[1] for line in payment.notes.splitlines() if line.startswith('UPI_PAYEE_NAME:')), configured_payee_name)
+    intent_params = urlencode({
+        'pa': payment.receiving_upi_id,
+        'pn': payee_name,
+        'am': f'{payment.amount:.2f}',
+        'cu': 'INR',
+        'tn': f'Loan repayment LN{payment.loan_id:06d}',
+        'tr': payment.reference,
+    })
+    return render(request, 'customer/upi_intent_checkout.html', {
+        'payment': payment,
+        'loan': payment.loan,
+        'payee_name': payee_name,
+        'upi_intent_uri': 'upi://pay?' + intent_params,
+    })
 
 
 @role_required('CUSTOMER')

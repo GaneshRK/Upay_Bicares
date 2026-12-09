@@ -12,3 +12,8 @@ private_uploads/
 backups/
 *.dump
 *.sqlite3
+
+# Ignore local environment variants, but keep safe templates tracked.
+.env.*
+!.env.example
+!.env.production.example
