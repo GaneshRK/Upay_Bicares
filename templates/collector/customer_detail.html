@@ -36,7 +36,7 @@
       <tbody>
       {% for row in loan_rows %}
       <tr>
-        <td>LN{{ row.loan.id|stringformat:'06d' }}</td>
+        <td>{{ row.loan.display_loan_id }}</td>
         <td>₹{{ row.loan.principal|floatformat:2 }}</td>
         <td>₹{{ row.loan.total_payable|floatformat:2 }}</td>
         <td>₹{{ row.loan.paid_amount|floatformat:2 }}</td>
@@ -74,5 +74,28 @@
       </tbody>
     </table>
   </div>
+</div>
+
+
+<div class="panel mb-4">
+  <h5 class="fw-bold">Application documents</h5>
+  {% for application in applications %}
+    <div class="border-top py-3">
+      <div class="d-flex flex-wrap justify-content-between gap-2 mb-2">
+        <strong>{{ application.application_id }}</strong>
+        <a class="btn btn-sm btn-outline-secondary" href="{% url 'application_detail' application.id %}">View application</a>
+      </div>
+      <div class="row g-2 small mb-2">
+        <div class="col-md-6">Aadhaar card image</div>
+        <div class="col-md-6">PAN card image</div>
+      </div>
+      <div class="d-flex flex-wrap gap-2">
+        {% if application.identity_document %}<a class="btn btn-sm btn-outline-primary" target="_blank" rel="noopener" href="{% url 'application_document' application.id 'identity' %}">View Aadhaar Card Image</a>{% endif %}
+        {% if application.address_document %}<a class="btn btn-sm btn-outline-primary" target="_blank" rel="noopener" href="{% url 'application_document' application.id 'address' %}">View PAN Card Image</a>{% endif %}
+        {% if application.income_document %}<a class="btn btn-sm btn-outline-primary" target="_blank" rel="noopener" href="{% url 'application_document' application.id 'income' %}">View income document</a>{% endif %}
+        {% if not application.identity_document and not application.address_document and not application.income_document %}<span class="muted">No documents uploaded.</span>{% endif %}
+      </div>
+    </div>
+  {% empty %}<p class="muted mb-0">No loan applications.</p>{% endfor %}
 </div>
 {% endblock %}

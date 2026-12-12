@@ -3,15 +3,17 @@
 {% block content %}
 <div class="page-head customer-page-head">
   <div><div class="section-label">CUSTOMER PORTAL · PAYMENT REVIEW</div><h2>Confirm Your Payment</h2><p class="muted">Please check the amount before continuing to payment.</p></div>
-  <span class="status">LN{{ loan.id|stringformat:'06d' }}</span>
+  <span class="status">{{ loan.display_loan_id }}</span>
 </div>
 <div class="row justify-content-center"><div class="col-lg-7 col-xl-6">
   <section class="panel">
     <div class="small muted">YOU ARE ABOUT TO PAY</div>
     <div class="display-4 fw-bold mb-3">₹{{ amount|floatformat:2 }}</div>
-    <div class="d-flex justify-content-between py-2 border-bottom"><span class="muted">Loan account</span><strong>LN{{ loan.id|stringformat:'06d' }}</strong></div>
+    <div class="d-flex justify-content-between py-2 border-bottom"><span class="muted">Loan account</span><strong>{{ loan.display_loan_id }}</strong></div>
     <div class="d-flex justify-content-between py-2 border-bottom"><span class="muted">Principal amount</span><strong>₹{{ loan.principal|floatformat:2 }}</strong></div>
-    <div class="d-flex justify-content-between py-2 border-bottom"><span class="muted">Remaining balance</span><strong>₹{{ outstanding_balance|floatformat:2 }}</strong></div>
+    <div class="d-flex justify-content-between py-2 border-bottom"><span class="muted">Remaining balance before payment</span><strong>₹{{ outstanding_balance|floatformat:2 }}</strong></div>
+    <div class="d-flex justify-content-between py-2 border-bottom"><span class="muted">Interest applied first</span><strong>₹{{ interest_to_pay|floatformat:2 }}</strong></div>
+    <div class="d-flex justify-content-between py-2 border-bottom"><span class="muted">Principal reduction</span><strong>₹{{ principal_reduction_preview|floatformat:2 }}</strong></div>
     <div class="alert alert-info mt-3 small">Continue only if this is the amount you want to pay. The payment will remain pending until UPAY BICARES staff verifies the receipt.</div>
     <form method="post" class="d-grid gap-2">
       {% csrf_token %}

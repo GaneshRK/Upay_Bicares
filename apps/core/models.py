@@ -12,7 +12,7 @@ from .validators import validate_company_logo
 private_document_storage = PrivateDocumentStorage()
 
 class User(AbstractUser):
- ROLE_CHOICES=[('CUSTOMER','Customer'),('COLLECTOR','Collector'),('ADMIN','Super Admin')]
+ ROLE_CHOICES=[('CUSTOMER','Customer'),('COLLECTOR','Collector'),('ADMIN','Admin')]
  role=models.CharField(max_length=12,choices=ROLE_CHOICES,default='CUSTOMER')
  public_id=models.CharField(max_length=20,unique=True,null=True,blank=True)
  phone=models.CharField(max_length=20,blank=True)
@@ -38,6 +38,9 @@ class User(AbstractUser):
    if kwargs.get('update_fields') is not None:
     kwargs['update_fields'] = set(kwargs['update_fields']) | {'public_id'}
   super().save(*args, **kwargs)
+ @property
+ def display_id(self):
+  return self.public_id or (f'ADM{self.pk:06d}' if self.pk else 'ADMIN')
  def __str__(self): return self.public_id or self.username
 
 class CollectorGroup(models.Model):
@@ -53,7 +56,7 @@ class LoanProduct(models.Model):
  def __str__(self): return self.name
 
 class LoanApplication(models.Model):
- STATUS=[('SUBMITTED','Submitted'),('REVIEW','Under Review'),('DOCS','Documents Required'),('APPROVED','Approved'),('ACTIVE','Loan Activated'),('REJECTED','Rejected'),('CANCELLED','Cancelled')]
+ STATUS=[('SUBMITTED','Submitted'),('REVIEW','Under Review'),('DOCS','Documents Required'),('APPROVED','Approved'),('ACTIVE','Loan Activated'),('REJECTED','Rejected'),('CANCELLED','Cancelled'),('CLOSED','Loan Closed')]
  EMPLOYMENT_CHOICES=[('SALARIED','Salaried'),('SELF_EMPLOYED','Self-employed'),('BUSINESS','Business owner'),('DAILY_WAGE','Daily wage'),('STUDENT','Student'),('HOMEMAKER','Homemaker'),('OTHER','Other')]
  YES_NO_CHOICES=[('NO','No'),('YES','Yes')]
  customer=models.ForeignKey(User,on_delete=models.PROTECT,related_name='loan_applications'); product=models.ForeignKey(LoanProduct,on_delete=models.PROTECT,null=True,blank=True); assigned_collector=models.ForeignKey(User,null=True,blank=True,on_delete=models.SET_NULL,related_name='assigned_applications')
@@ -100,7 +103,11 @@ class Loan(models.Model):
  @property
  def paid_amount(self): return self.payments.filter(status='VERIFIED').aggregate(v=models.Sum('amount'))['v'] or Decimal('0.00')
  @property
- def balance(self): return max(Decimal('0.00'),self.total_payable-self.paid_amount)
+ def balance(self):
+  # Dynamic payoff balance: accrued unpaid weekly interest plus remaining principal.
+  # Future, unearned weekly interest is not charged after principal is prepaid.
+  from .financial_ledger import build_loan_ledger
+  return build_loan_ledger(self)['current_outstanding']
  def save(self, *args, **kwargs):
   if self.pk and not self._state.adding:
    original = type(self).objects.filter(pk=self.pk).values(
@@ -114,7 +121,13 @@ class Loan(models.Model):
   super().save(*args, **kwargs)
  def delete(self, *args, **kwargs):
   raise ValidationError('Loan records cannot be deleted. Use an authorized closure or reversal workflow.')
- def __str__(self): return f'LN{self.pk:06d}'
+ @property
+ def display_loan_id(self):
+  # Loan number shares the global application sequence when created from an application.
+  # Legacy loans without a linked application retain their original primary-key number.
+  sequence = self.application_id or self.pk
+  return f'LN{sequence:06d}'
+ def __str__(self): return self.display_loan_id
 
 class Installment(models.Model):
  loan=models.ForeignKey(Loan,on_delete=models.PROTECT,related_name='installments'); number=models.PositiveIntegerField(); schedule_version=models.PositiveIntegerField(default=1); is_current=models.BooleanField(default=True, db_index=True); due_date=models.DateField(); scheduled_amount=models.DecimalField(max_digits=12,decimal_places=2); principal_component=models.DecimalField(max_digits=12,decimal_places=2,default=0); interest_component=models.DecimalField(max_digits=12,decimal_places=2,default=0)

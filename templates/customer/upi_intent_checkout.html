@@ -7,33 +7,34 @@
     <h2>Complete Your UPI Payment</h2>
     <p class="muted">Open your UPI app, review the payee and amount, and authorize the transfer inside the app. UPAY staff will verify the bank credit before updating your loan.</p>
   </div>
-  <span class="status">LN{{ loan.id|stringformat:'06d' }}</span>
+  <span class="status">{{ loan.display_loan_id }}</span>
 </div>
 <div class="row justify-content-center"><div class="col-lg-7 col-xl-6">
   <section class="panel">
     <div class="small muted">AMOUNT TO PAY</div>
     <div class="display-4 fw-bold mb-3">₹{{ payment.amount|floatformat:2 }}</div>
-    <div class="d-flex justify-content-between py-2 border-bottom"><span class="muted">Loan account</span><strong>LN{{ loan.id|stringformat:'06d' }}</strong></div>
+    <div class="d-flex justify-content-between py-2 border-bottom"><span class="muted">Loan account</span><strong>{{ loan.display_loan_id }}</strong></div>
     <div class="d-flex justify-content-between py-2 border-bottom"><span class="muted">UPI payee</span><strong>{{ payee_name }}</strong></div>
     <div class="d-flex justify-content-between py-2 border-bottom"><span class="muted">UPI ID</span><strong>{{ payment.receiving_upi_id }}</strong></div>
     <div class="d-flex justify-content-between py-2 border-bottom"><span class="muted">Payment reference</span><strong>{{ payment.reference }}</strong></div>
     <div class="alert alert-warning mt-3" role="alert"><strong>Important:</strong> After paying, return to this page and submit your UTR if available. Opening the UPI app, returning to this page, or uploading a screenshot does not verify payment. Your loan balance will not change until staff confirms actual bank credit.</div>
     {% if payment.status == 'PENDING' %}
-      <a class="btn btn-green btn-lg w-100" href="{{ upi_intent_uri }}">Open UPI App</a>
-      <p class="small muted mt-2">UPI Intent is designed for supported Android mobile browsers. If this page is open on a desktop or an unsupported device, open the HTTPS page on an Android phone with a UPI app installed.</p>
+      <a class="btn btn-green btn-lg w-100" href="{{ navi_intent_uri }}">Pay with Navi UPI</a>
+      <a class="btn btn-outline-secondary w-100 mt-2" href="{{ upi_intent_uri }}">Use another UPI app</a>
+      <p class="small muted mt-2">The first button targets the installed Navi Android app. Navi must be installed and support UPI intent handoff. The second button opens the standard UPI app chooser. The amount is prefilled by UPAY; the UPI app may still allow changes, so verify the amount before authorizing.</p>
       <hr>
-      <h5>Already completed the transfer?</h5>
+      <h5>Payment completed in your UPI app?</h5>
       <form method="post" class="d-grid gap-2">
         {% csrf_token %}
         <label class="form-label" for="utr">UTR / bank reference (optional)</label>
         <input class="form-control" id="utr" name="utr" maxlength="64" minlength="6" pattern="[A-Za-z0-9/-]{6,64}" placeholder="Enter UTR from your UPI app">
-        <div class="form-text">You can find the UTR in the transaction details of your UPI app. Do not enter your UPI PIN.</div>
-        <button class="btn btn-outline-primary" type="submit">Submit payment details for verification</button>
+        <div class="form-text">Enter the UTR if available. Do not enter your UPI PIN. Submitting this form alerts Admin and the assigned Collector; bank credit still requires verification.</div>
+        <button class="btn btn-green btn-lg w-100" type="submit">I Have Paid – Confirm Payment</button>
       </form>
     {% else %}
       <div class="alert alert-info mt-3">This payment is {{ payment.get_status_display }}.</div>
     {% endif %}
-    <a href="{% url 'customer_loans' %}" class="btn btn-link px-0 mt-2">Return to My Loans</a>
+    <a href="{% url 'dashboard' %}" class="btn btn-link px-0 mt-2">Return to Dashboard</a>
   </section>
 </div></div>
 {% endblock %}

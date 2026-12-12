@@ -1,18 +1,21 @@
 {% extends 'base.html' %}
 {% block content %}
 <div class="page-head">
-  <div><div class="section-label">FINANCIAL CONTROL</div><h2>Payment Audit Trail</h2><p class="muted">Append-only transaction events and installment allocations.</p></div>
+  <div><div class="section-label">FINANCIAL CONTROL</div><h2>Payment Audit Trail</h2><p class="muted">Append-only transaction events and the interest-first financial split.</p></div>
   <a class="btn btn-outline-primary" href="{% url 'payments' %}">Back to payments</a>
 </div>
+{% if financial_split %}
+<div class="panel mb-3"><h5>Interest-first financial allocation</h5><div class="row g-3"><div class="col-md-3"><small class="muted">Received date</small><div class="fw-bold">{{ financial_split.received_date }}</div></div><div class="col-md-3"><small class="muted">Interest applied</small><div class="fw-bold">₹{{ financial_split.interest_paid }}</div></div><div class="col-md-3"><small class="muted">Principal reduced</small><div class="fw-bold">₹{{ financial_split.principal_reduction }}</div></div><div class="col-md-3"><small class="muted">Principal remaining</small><div class="fw-bold">₹{{ financial_split.principal_remaining_after }}</div></div></div></div>
+{% endif %}
 <div class="panel mb-3">
   <div class="row g-3">
     <div class="col-md-3"><div class="small text-muted">Payment</div><strong>{{ payment.payment_id }}</strong></div>
     <div class="col-md-3"><div class="small text-muted">Customer</div><strong>{{ payment.customer.get_full_name|default:payment.customer.username }}</strong></div>
-    <div class="col-md-2"><div class="small text-muted">Loan</div><strong>LN{{ payment.loan_id|stringformat:'06d' }}</strong></div>
+    <div class="col-md-2"><div class="small text-muted">Loan</div><strong>{{ payment.loan.display_loan_id }}</strong></div>
     <div class="col-md-2"><div class="small text-muted">Amount</div><strong>₹{{ payment.amount }}</strong></div>
     <div class="col-md-2"><div class="small text-muted">Status</div><strong>{{ payment.get_status_display }}</strong></div>
-    <div class="col-md-3"><div class="small text-muted">Recorded by</div>{{ payment.recorded_by|default:'Customer' }}</div>
-    <div class="col-md-3"><div class="small text-muted">Verified by</div>{{ payment.verified_by|default:'—' }}</div>
+    <div class="col-md-3"><div class="small text-muted">Recorded by ID</div>{{ payment.recorded_by.display_id|default:'—' }}</div>
+    <div class="col-md-3"><div class="small text-muted">Verified by ID</div>{{ payment.verified_by.display_id|default:'—' }}</div>
     <div class="col-md-3"><div class="small text-muted">Created</div>{{ payment.created_at|date:'d M Y H:i:s' }}</div>
     <div class="col-md-3"><div class="small text-muted">Verified at</div>{{ payment.verified_at|date:'d M Y H:i:s'|default:'—' }}</div>
     <div class="col-md-6"><div class="small text-muted">Receiving UPI ID</div><strong>{{ payment.receiving_upi_id|default:'—' }}</strong></div>
@@ -20,7 +23,7 @@
   </div>
 </div>
 <div class="panel mb-3">
-  <h5>Installment allocation ledger</h5>
+  <h5>Legacy installment allocation (reference only)</h5>
   <div class="table-responsive"><table class="table"><thead><tr><th>Installment</th><th>Due date</th><th>Allocated</th></tr></thead><tbody>
   {% for a in allocations %}<tr><td>#{{ a.installment.number }}</td><td>{{ a.installment.due_date|date:'d M Y' }}</td><td>₹{{ a.amount }}</td></tr>
   {% empty %}<tr><td colspan="3" class="text-center text-muted">No allocation recorded for this payment.</td></tr>{% endfor %}

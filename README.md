@@ -1,3 +1,7 @@
+## V12.9.1.2 – Customer Pay Now and interest-first financial ledger
+
+See `V12_9_1_2_CUSTOMER_PAYMENT_LEDGER_FIX.md` for the current customer payment fixes, financial calculation rules, and deployment cautions.
+
 ## V12.8.2 – Versioned loan restructuring and FIFO payment reallocation
 
 See `V12_8_2_CHANGELOG_AND_SETUP.md` for the PostgreSQL upgrade steps and verification commands.
@@ -289,3 +293,12 @@ Payment verification forms now preserve the clicked action value (`verify` or `r
 Responsive mobile layout refinements and phone-on-Wi-Fi local testing instructions are in `MOBILE_TESTING_AND_PAYMENT_FIXES.md`. For a phone to reach a local Django server, run `python manage.py runserver 0.0.0.0:8000` and browse to the PC's LAN IPv4 address, not `127.0.0.1`. Use development-only HTTP/debug settings for that test; never use them in production.
 
 Regression tests were added for automatic sanction, EMI schedule creation, payment verification/allocation/notification, and Collector approval permissions. Run `python manage.py test apps.core` and `python manage.py check` after installing `requirements.txt` in the target environment.
+
+
+## V12.9 build
+
+See `V12_9_RELEASE_NOTES_AND_DEPLOYMENT.md` for included changes, important implementation limits, Navi UPI intent behavior and the required deployment test gate. This build is based on the V12.8.3 Direct UPI Intent source archive.
+
+
+## V12.9.1
+See `V12_9_1_RELEASE_NOTES_AND_DEPLOYMENT.md` for the incremental changes, local Windows run command, and production migration cautions.

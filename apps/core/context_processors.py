@@ -13,7 +13,12 @@ def company_branding(request):
         except Exception:
             # Keep login/public pages available during initial database setup.
             unread_count = 0
-    return {"company_settings": branding, "unread_notification_count": unread_count}
+    from django.conf import settings
+    return {
+        "company_settings": branding,
+        "unread_notification_count": unread_count,
+        "developer_website_url": getattr(settings, "DEVELOPER_WEBSITE_URL", ""),
+    }
 
 COLLECTOR_ACCESS_KEYS = (
     'can_view_customers', 'can_add_customers', 'can_edit_customers',

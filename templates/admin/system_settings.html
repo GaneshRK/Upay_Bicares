@@ -3,17 +3,17 @@
 {% block content %}
 <div class="container-fluid px-0">
   <div class="d-flex flex-wrap justify-content-between align-items-center gap-3 mb-4">
-    <div><p class="text-uppercase small fw-bold text-success mb-1">Super Admin</p><h1 class="h3 fw-bold mb-1">System Settings</h1><p class="text-muted mb-0">Manage application defaults, payment availability, notifications, sessions and maintenance.</p></div>
+    <div><p class="text-uppercase small fw-bold text-success mb-1">Admin</p><h1 class="h3 fw-bold mb-1">System Settings</h1><p class="text-muted mb-0">Manage application defaults, payment availability, notifications, sessions and maintenance.</p></div>
     <a class="btn btn-outline-secondary" href="{% url 'dashboard' %}">Back to dashboard</a>
   </div>
   <form method="post">{% csrf_token %}
     <div class="row g-4">
       <div class="col-12 col-xl-6"><section class="card border-0 shadow-sm rounded-4 h-100"><div class="card-body p-4">
-        <h2 class="h5 mb-3"><i class="bi bi-globe2 me-2 text-success"></i>General configuration</h2>
+        <h2 class="h5 mb-3">General configuration</h2>
         <div class="mb-3"><label class="form-label fw-semibold">Currency code</label><input class="form-control" name="currency" maxlength="3" value="{{ settings_values.currency|default:'INR' }}" required><div class="form-text">Three-letter code, e.g. INR.</div></div>
         <div class="mb-3"><label class="form-label fw-semibold">Time zone</label><input class="form-control" name="timezone" value="{{ settings_values.timezone|default:'Asia/Kolkata' }}" required><div class="form-text">IANA time zone, e.g. Asia/Kolkata.</div></div>
-        <div class="mb-3"><label class="form-label fw-semibold">Session timeout (minutes)</label><input type="number" class="form-control" name="session_timeout_minutes" min="5" max="1440" value="{{ settings_values.session_timeout_minutes|default:30 }}" required></div>
-        <div class="mb-0"><label class="form-label fw-semibold">Maximum document upload (MB)</label><input type="number" class="form-control" name="max_document_upload_mb" min="1" max="20" value="{{ settings_values.max_document_upload_mb|default:5 }}" required></div>
+        <div class="mb-3"><label class="form-label fw-semibold">Session timeout (minutes)</label><input type="number" class="form-control" name="session_timeout_minutes" min="5" max="43200" value="{{ settings_values.session_timeout_minutes|default:43200 }}" required><div class="form-text">Persistent session: up to 30 days of activity. Users can end it with Logout.</div></div>
+        <div class="mb-0"><label class="form-label fw-semibold">Maximum document upload (MB)</label><input type="number" class="form-control" name="max_document_upload_mb" min="1" max="20" value="5" readonly required><div class="form-text">Fixed maximum: 5 MB per uploaded file.</div></div>
       </div></section></div>
       <div class="col-12 col-xl-6"><section class="card border-0 shadow-sm rounded-4 h-100"><div class="card-body p-4">
         <h2 class="h5 mb-3"><i class="bi bi-cash-coin me-2 text-success"></i>Loan defaults</h2>
@@ -35,10 +35,27 @@
         <h2 class="h5 mb-3"><i class="bi bi-cone-striped me-2 text-warning"></i>Maintenance mode</h2>
         <div class="form-check form-switch mb-3"><input class="form-check-input" type="checkbox" name="maintenance_mode" id="maintenance_mode" {% if settings_values.maintenance_mode %}checked{% endif %}><label class="form-check-label fw-semibold" for="maintenance_mode">Enable maintenance mode</label></div>
         <label class="form-label fw-semibold" for="maintenance_message">Customer-facing message</label><textarea class="form-control" rows="3" maxlength="500" name="maintenance_message" id="maintenance_message" required>{{ settings_values.maintenance_message|default:'We are performing scheduled maintenance. Please try again shortly.' }}</textarea>
-        <div class="alert alert-warning mt-3 mb-0 small">When enabled, non-admin users see a maintenance page. Super Admins can still sign in and manage the system.</div>
+        <div class="alert alert-warning mt-3 mb-0 small">When enabled, non-admin users see a maintenance page. Admins can still sign in and manage the system.</div>
       </div></section></div>
-      <div class="col-12"><div class="d-flex flex-wrap justify-content-end gap-2"><a href="{% url 'system_settings' %}" class="btn btn-light">Reset</a><button type="submit" class="btn btn-primary px-4"><i class="bi bi-check2-circle me-1"></i>Save system settings</button></div></div>
+      <div class="col-12"><div class="d-flex flex-wrap justify-content-end gap-2"><a href="{% url 'system_settings' %}" class="btn btn-light">Reset</a><button type="submit" class="btn btn-primary px-4">Save system settings</button></div></div>
     </div>
   </form>
+  <section class="card border-0 shadow-sm rounded-4 mt-4">
+    <div class="card-body p-4">
+      <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+        <div><h2 class="h5 mb-1">Company branding</h2><p class="text-muted small mb-0">Logo, company name and tagline used in navigation, footer and browser tab icon.</p></div>
+        {% if branding.logo %}<img src="{{ branding.logo.url }}?v={{ branding.updated_at|date:'U' }}" alt="Current company logo" style="max-width:120px;max-height:64px;object-fit:contain">{% endif %}
+      </div>
+      <form method="post" enctype="multipart/form-data">
+        {% csrf_token %}<input type="hidden" name="branding_submit" value="yes">
+        <div class="row g-3">
+          {% for field in branding_form %}
+          <div class="col-12 col-md-6"><label class="form-label fw-semibold" for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% if field.help_text %}<div class="form-text">{{ field.help_text }}</div>{% endif %}{% for error in field.errors %}<div class="text-danger small">{{ error }}</div>{% endfor %}</div>
+          {% endfor %}
+        </div>
+        <button type="submit" class="btn btn-primary mt-3">Save branding</button>
+      </form>
+    </div>
+  </section>
 </div>
 {% endblock %}

@@ -643,3 +643,25 @@ See `AUDIT_REPORT_TASK11.md` for the detailed findings, corrected files, validat
 - Enriched payment verification audit entries with previous/new status, transaction identifiers, verifier role/time, rejection reason, and allocation total.
 - Enriched pending amount-correction audit entries with payment ID, old/new amounts, correction reason, actor role, and timestamp.
 - No database schema changes; existing append-only audit records and payment allocations are preserved.
+
+
+## V12.9 (source build)
+- Added Navi-targeted Android UPI intent with standard UPI fallback.
+- Added responsive navigation/footer, branding integration in System Settings, session persistence, customer card updates, weekly-interest term entry and overdue notification recipients.
+- See `V12_9_RELEASE_NOTES_AND_DEPLOYMENT.md` for verification and migration-dependent work not included.
+
+
+## V12.9.1 – Customer/Admin/Collector and responsive UI updates
+- Built incrementally from the V12.9 Direct Navi UPI archive.
+- Added customer weekly-interest/current-balance display and payment confirmation notifications/redirect.
+- Aligned loan display ID suffix with the linked global application ID.
+- Tightened Collector payment, edit, and view permissions; added final-maturity overdue notification behavior.
+- Added required Aadhaar/PAN image uploads, sticky navigation, responsive control wrapping, footer refinements, local network hosts, and Windows run command.
+- See `V12_9_1_RELEASE_NOTES_AND_DEPLOYMENT.md` for limitations and deployment cautions.
+
+## V12.9.1.2 – Customer Pay Now, signed-in navigation, and interest-first ledger
+- Fixed Dashboard Pay Now availability context to match My Loans.
+- Signed-in logo/company link and public/login/signup routes now return authenticated users to Dashboard.
+- Added a verified-payment interest-first ledger: accrued interest first, then immediate principal reduction; future unearned interest stops when principal is fully repaid.
+- Added staff-entered received date, immutable ledger snapshots, customer payment history, and pre-payment split preview.
+- No database schema migration added; preserve live migration history and legacy records.

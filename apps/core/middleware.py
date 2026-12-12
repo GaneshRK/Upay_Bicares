@@ -81,8 +81,7 @@ class SystemConfigurationMiddleware:
             }, request=request)
             return HttpResponse(html, status=503)
         if getattr(request, 'session', None) is not None and request.user.is_authenticated:
-            try:
-                request.session.set_expiry(int(data.get('session_timeout_minutes', 30)) * 60)
-            except (TypeError, ValueError):
-                request.session.set_expiry(1800)
+            # V12.9: sliding 30-day session. The account remains signed in until
+            # explicit logout or the session is invalidated by security controls.
+            request.session.set_expiry(60 * 60 * 24 * 30)
         return self.get_response(request)

@@ -4,7 +4,8 @@ from decimal import Decimal
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps" / "core"))
-from repayment_math import build_installment_amounts, fifo_payment_allocations
+from repayment_math import build_installment_amounts, fifo_payment_allocations, interest_first_payment_ledger
+from datetime import date, timedelta
 
 
 class RepaymentMathTests(unittest.TestCase):
@@ -42,6 +43,49 @@ class RepaymentMathTests(unittest.TestCase):
         )
         self.assertEqual(sum(row[3] for row in allocations), Decimal("100.00"))
         self.assertEqual(credit, {1: Decimal("20.00")})
+
+    def test_interest_first_extra_payment_reduces_principal_immediately(self):
+        start = date(2026, 12, 5)
+        due_dates = [start + timedelta(days=7 * i) for i in range(5)]
+        ledger = interest_first_payment_ledger(
+            [(1, "967.00", due_dates[0])], due_dates, ["67.00"] * 5, "1000.00",
+            principal_components=["200.00"] * 5, as_of=due_dates[0],
+        )
+        self.assertEqual(ledger['payment_splits'][1]['interest_paid'], "67.00")
+        self.assertEqual(ledger['payment_splits'][1]['principal_reduction'], "900.00")
+        self.assertEqual(ledger['principal_remaining'], Decimal("100.00"))
+        self.assertEqual(ledger['current_outstanding'], Decimal("100.00"))
+        next_week = interest_first_payment_ledger(
+            [(1, "967.00", due_dates[0])], due_dates, ["67.00"] * 5, "1000.00",
+            principal_components=["200.00"] * 5, as_of=due_dates[1],
+        )
+        self.assertEqual(next_week['current_outstanding'], Decimal("167.00"))
+        self.assertEqual(next_week['weekly_installment_amount'], Decimal("167.00"))
+
+    def test_next_payment_clears_final_interest_and_remaining_principal(self):
+        start = date(2026, 12, 5)
+        due_dates = [start + timedelta(days=7 * i) for i in range(5)]
+        ledger = interest_first_payment_ledger(
+            [(1, "967.00", due_dates[0]), (2, "167.00", due_dates[1])],
+            due_dates, ["67.00"] * 5, "1000.00",
+            principal_components=["200.00"] * 5, as_of=due_dates[4],
+        )
+        self.assertEqual(ledger['principal_remaining'], Decimal("0.00"))
+        self.assertEqual(ledger['interest_due'], Decimal("0.00"))
+        self.assertEqual(ledger['current_outstanding'], Decimal("0.00"))
+
+    def test_partial_payment_is_applied_to_interest_before_principal(self):
+        start = date(2026, 12, 5)
+        due_dates = [start + timedelta(days=7 * i) for i in range(5)]
+        ledger = interest_first_payment_ledger(
+            [(1, "165.00", due_dates[0])], due_dates, ["67.00"] * 5, "1000.00",
+            principal_components=["200.00"] * 5, as_of=due_dates[1],
+        )
+        self.assertEqual(ledger['payment_splits'][1]['interest_paid'], "67.00")
+        self.assertEqual(ledger['payment_splits'][1]['principal_reduction'], "98.00")
+        self.assertEqual(ledger['principal_remaining'], Decimal("902.00"))
+        self.assertEqual(ledger['interest_due'], Decimal("67.00"))
+        self.assertEqual(ledger['current_outstanding'], Decimal("969.00"))
 
 
 if __name__ == "__main__":

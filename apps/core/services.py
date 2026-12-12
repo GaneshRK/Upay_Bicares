@@ -4,7 +4,7 @@ from django.db import transaction
 from django.db.models import Sum
 from django.utils import timezone
 from django.core.exceptions import ValidationError
-from .models import Loan,Installment,PaymentAllocation,AuditLog,Notification
+from .models import Loan,Installment,PaymentAllocation,AuditLog,Notification,User
 
 def money(v): return Decimal(v).quantize(Decimal('0.01'),rounding=ROUND_HALF_UP)
 
@@ -52,53 +52,81 @@ def next_payment_amount(loan):
 
     return money(amount)
 @transaction.atomic
-def activate_loan(application,admin,collector=None):
+def activate_loan(application, admin, collector=None):
  # Idempotency guard: an application can produce only one loan account.
  existing = Loan.objects.select_for_update().filter(application=application).first()
  if existing:
   return existing
  if application.status not in ('APPROVED', 'ACTIVE'):
   raise ValidationError('Only an approved application can be sanctioned.')
- p=application.product
- principal=money(application.proposed_amount or application.requested_amount)
- periods=application.proposed_duration or application.duration
- frequency=application.proposed_frequency or application.frequency
+ principal = money(application.proposed_amount or application.requested_amount)
+ periods = application.proposed_duration or application.duration
+ frequency = application.proposed_frequency or application.frequency
+ weekly_interest = money(application.proposed_interest_rate or Decimal('0.00'))
  if application.proposed_installment_amount is None or application.proposed_first_due_date is None:
-  raise ValidationError('Installment amount and first due date must be set by an authorized reviewer before approval.')
- emi=money(application.proposed_installment_amount)
- total=money(emi*periods)
- if emi <= 0 or total < principal:
-  raise ValidationError('The installment amount multiplied by the duration must cover the approved purchase amount.')
- interest=money(total-principal)
- annual_rate=application.proposed_interest_rate if application.proposed_interest_rate is not None else Decimal('0')
- interest_method='FLAT'
- loan=Loan.objects.create(customer=application.customer,application=application,principal=principal,annual_rate=annual_rate,interest_method=interest_method,total_interest=interest,total_payable=total,duration=periods,frequency=frequency,assigned_collector=collector or application.assigned_collector)
- remaining=total; start=loan.start_date
- for n in range(1,periods+1):
-  amount=remaining if n==periods else emi; remaining-=amount
-  due=application.proposed_first_due_date+timedelta(days=7*(n-1) if frequency=='WEEKLY' else 30*(n-1))
-  Installment.objects.create(loan=loan,number=n,due_date=due,scheduled_amount=amount)
- application.activated_at=timezone.now(); application.save(update_fields=['activated_at'])
- AuditLog.objects.create(actor=admin,action='LOAN_ACTIVATED',entity='Loan',entity_id=loan.pk,details={'application':application.pk,'total':str(total),'annual_rate':str(annual_rate)})
+  raise ValidationError('Weekly interest, duration and loan start date must be set by an authorized reviewer before approval.')
+ if periods < 1:
+  raise ValidationError('Loan duration must be at least one installment.')
+ interest = money(weekly_interest * periods)
+ total = money(principal + interest)
+ emi = money(total / periods)
+ annual_rate = Decimal('0.00')  # V12.9 contract stores a fixed per-week interest amount, not an annual rate.
+ interest_method = 'FLAT'
+ loan = Loan.objects.create(
+  customer=application.customer, application=application, principal=principal,
+  annual_rate=annual_rate, interest_method=interest_method,
+  total_interest=interest, total_payable=total, duration=periods,
+  frequency=frequency, start_date=application.proposed_first_due_date,
+  assigned_collector=collector or application.assigned_collector
+ )
+ # Distribute paise exactly; each schedule row carries its own interest/principal
+ # components for display and subsequent reconciliation.
+ total_paise = int(total * 100)
+ base, remainder = divmod(total_paise, int(periods))
+ interest_paise = int(weekly_interest * 100)
+ cursor = application.proposed_first_due_date
+ for index in range(int(periods)):
+  installment_paise = base + (1 if index < remainder else 0)
+  amount = (Decimal(installment_paise) / 100).quantize(Decimal('0.01'))
+  interest_component = min(amount, (Decimal(interest_paise) / 100).quantize(Decimal('0.01')))
+  principal_component = money(amount - interest_component)
+  Installment.objects.create(
+   loan=loan, number=index + 1, due_date=cursor,
+   scheduled_amount=amount, principal_component=principal_component,
+   interest_component=interest_component
+  )
+  cursor += timedelta(days=7 if frequency == 'WEEKLY' else 30)
+ application.activated_at = timezone.now()
+ application.save(update_fields=['activated_at'])
+ AuditLog.objects.create(
+  actor=admin, action='LOAN_ACTIVATED', entity='Loan', entity_id=loan.pk,
+  details={'application': application.pk, 'principal': str(principal),
+           'weekly_interest_amount': str(weekly_interest), 'duration': periods,
+           'total_interest': str(interest), 'total_payable': str(total)}
+ )
  return loan
 
 @transaction.atomic
 def allocate_payment(payment):
-    """Allocate a verified payment oldest-due-first, exactly once.
+    """Record an interest-first financial ledger and preserve legacy schedule rows.
 
-    Lock the payment, loan, and installment rows before writing the ledger.
-    Any amount that cannot be allocated rolls the entire transaction back.
+    Payment and principal/interest split are sourced from immutable verified
+    Payment rows plus bank-received date. Legacy PaymentAllocation rows are
+    retained when they fit the old installment schedule, but are not the source
+    of truth for principal outstanding.
     """
-    if not getattr(payment, "pk", None):
-        raise ValidationError("Save the payment before allocating it.")
-
-    locked_payment = type(payment).objects.select_for_update().select_related("loan").get(pk=payment.pk)
-    if locked_payment.status != "VERIFIED":
-        raise ValidationError("Only verified payments can be allocated.")
+    if not getattr(payment, 'pk', None):
+        raise ValidationError('Save the payment before allocating it.')
+    locked_payment = type(payment).objects.select_for_update().select_related('loan').get(pk=payment.pk)
+    if locked_payment.status != 'VERIFIED':
+        raise ValidationError('Only verified payments can be allocated.')
     if not locked_payment.amount.is_finite() or locked_payment.amount <= 0:
-        raise ValidationError("Payment amount must be greater than zero.")
+        raise ValidationError('Payment amount must be greater than zero.')
     if locked_payment.allocations.filter(installment__is_current=True).exists():
-        raise ValidationError("This payment has already been allocated.")
+        # Idempotent retry: the financial snapshot can still be refreshed.
+        from .financial_ledger import record_loan_ledger_snapshot
+        record_loan_ledger_snapshot(locked_payment.loan, actor=locked_payment.verified_by)
+        return list(locked_payment.allocations.all())
 
     loan = Loan.objects.select_for_update().get(pk=locked_payment.loan_id)
     remaining = money(locked_payment.amount)
@@ -106,110 +134,116 @@ def allocate_payment(payment):
     installments = list(
         Installment.objects.select_for_update()
         .filter(loan_id=loan.pk, is_current=True)
-        .order_by("due_date", "number")
+        .order_by('due_date', 'number')
     )
-
     for installment in installments:
         already_paid = installment.allocations.filter(
-            payment__status="VERIFIED", installment__is_current=True
-        ).aggregate(v=Sum("amount"))["v"] or Decimal("0.00")
+            payment__status='VERIFIED', installment__is_current=True
+        ).aggregate(v=Sum('amount'))['v'] or Decimal('0.00')
         due = money(installment.scheduled_amount - already_paid)
-        if due < 0:
-            raise ValidationError(
-                f"Installment #{installment.number} is already over-allocated. "
-                "Reconcile the allocation ledger before continuing."
-            )
         if due <= 0:
             continue
         take = min(due, remaining)
         if take > 0:
-            allocation_rows.append(
-                PaymentAllocation(payment=locked_payment, installment=installment, amount=take)
-            )
+            allocation_rows.append(PaymentAllocation(payment=locked_payment, installment=installment, amount=take))
             remaining = money(remaining - take)
         if remaining <= 0:
             break
-
+    # Legacy schedule capacity can be lower than the dynamic payoff balance
+    # (particularly after old partial/advance allocations). Never reject a real
+    # verified bank payment just because that legacy schedule cannot represent it.
     if remaining > 0:
-        raise ValidationError(
-            f"Payment allocation is incomplete by ₹{remaining:.2f}. "
-            "The payment verification transaction has been rolled back."
-        )
-    if not allocation_rows:
-        raise ValidationError("No outstanding installment balance is available for allocation.")
-
-    for allocation in allocation_rows:
-        allocation.save()
+        allocation_rows = []
+    else:
+        for allocation in allocation_rows:
+            allocation.save()
 
     AuditLog.objects.create(
-        actor=locked_payment.verified_by,
-        action="PAYMENT_ALLOCATED",
-        entity="Payment",
-        entity_id=str(locked_payment.pk),
+        actor=locked_payment.verified_by, action='PAYMENT_ALLOCATED',
+        entity='Payment', entity_id=str(locked_payment.pk),
         details={
-            "loan_id": loan.pk,
-            "customer_id": locked_payment.customer_id,
-            "payment_amount": str(locked_payment.amount),
-            "allocations": [
-                {
-                    "installment_id": row.installment_id,
-                    "installment_number": row.installment.number,
-                    "amount": str(row.amount),
-                }
+            'loan_id': loan.pk, 'customer_id': locked_payment.customer_id,
+            'payment_amount': str(locked_payment.amount),
+            'legacy_schedule_allocations': [
+                {'installment_id': row.installment_id, 'installment_number': row.installment.number, 'amount': str(row.amount)}
                 for row in allocation_rows
             ],
-            "allocated_total": str(money(locked_payment.amount)),
+            'legacy_schedule_allocated_total': str(money(locked_payment.amount - remaining)) if allocation_rows else '0.00',
+            'financial_source_of_truth': 'interest-first then principal ledger',
         },
     )
+    from .financial_ledger import record_loan_ledger_snapshot
+    record_loan_ledger_snapshot(loan, actor=locked_payment.verified_by)
     return allocation_rows
 
 
 def overdue_installments(loan_queryset=None, today=None):
-    """Return unpaid installments whose contractual due date has passed."""
+    """List loans at contractual maturity with principal still unpaid."""
     today = today or timezone.localdate()
-    queryset = Installment.objects.select_related('loan', 'loan__customer', 'loan__assigned_collector')
+    from .financial_ledger import build_loan_ledger
+    loans = Loan.objects.select_related('customer', 'assigned_collector').filter(status__in=['ACTIVE', 'COMPLETED'])
     if loan_queryset is not None:
-        queryset = queryset.filter(loan__in=loan_queryset)
+        loans = loans.filter(pk__in=loan_queryset.values('pk'))
     result = []
-    for installment in queryset.filter(is_current=True, due_date__lt=today).order_by('due_date', 'loan_id', 'number'):
-        outstanding = installment.outstanding
-        if outstanding > 0 and installment.loan.status == 'ACTIVE':
-            result.append((installment, outstanding))
+    for loan in loans:
+        final_installment = loan.installments.filter(is_current=True).order_by('-due_date', '-number').first()
+        if not final_installment or final_installment.due_date > today:
+            continue
+        ledger = build_loan_ledger(loan, as_of=today)
+        if ledger['principal_remaining'] > 0:
+            result.append((final_installment, ledger['principal_remaining']))
     return result
 
 
 def send_overdue_reminder(installment, actor=None):
-    """Create one in-app reminder per installment; never change the ledger."""
+    """Create one maturity-overdue reminder for a final-week loan with principal remaining."""
     from .models import AuditLog, Notification
-    if installment.due_date >= timezone.localdate() or installment.outstanding <= 0:
+    loan = installment.loan
+    if loan.status not in ('ACTIVE', 'COMPLETED') or installment.due_date > timezone.localdate():
         return False
-    if installment.loan.status != 'ACTIVE':
+    rows = list(loan.installments.filter(is_current=True).order_by('due_date', 'number'))
+    if not rows or rows[-1].pk != installment.pk:
         return False
-    action = 'EMI_OVERDUE_REMINDER_SENT'
-    if AuditLog.objects.filter(action=action, entity='Installment', entity_id=str(installment.pk)).exists():
+    from .financial_ledger import build_loan_ledger
+    ledger = build_loan_ledger(loan, as_of=timezone.localdate())
+    principal_remaining = ledger['principal_remaining']
+    if principal_remaining <= 0:
         return False
-    amount = installment.outstanding
-    Notification.objects.create(
-        user=installment.loan.customer,
-        title='EMI payment overdue',
-        message=(f'Installment #{installment.number} for loan LN{installment.loan_id:06d} '
-                 f'was due on {installment.due_date:%d %b %Y}. Outstanding for this installment: ₹{amount:.2f}. '
-                 'Please make a payment or contact your Collector.')
+    action = 'LOAN_MATURITY_OVERDUE_REMINDER_SENT'
+    if AuditLog.objects.filter(
+        action__in=[action, 'LOAN_BECAME_OVERDUE'], entity='Loan', entity_id=str(loan.pk)
+    ).exists():
+        return False
+    overdue_message = (
+        f'Loan {loan.display_loan_id} has reached its final scheduled week. '
+        f'Remaining principal: ₹{principal_remaining:.2f}.'
     )
+    Notification.objects.create(
+        user=loan.customer, title='Loan repayment overdue',
+        message=overdue_message + ' Please contact your assigned Collector or UPAY BICARES.'
+    )
+    recipients = set(User.objects.filter(role='ADMIN', is_active=True).values_list('pk', flat=True))
+    if loan.assigned_collector_id:
+        recipients.add(loan.assigned_collector_id)
+    for recipient_id in recipients:
+        Notification.objects.create(
+            user_id=recipient_id, title='Assigned loan is overdue',
+            message=overdue_message + f' Customer ID: {loan.customer.display_id}.'
+        )
     AuditLog.objects.create(
-        actor=actor, action=action, entity='Installment', entity_id=str(installment.pk),
-        details={'loan_id': installment.loan_id, 'customer_id': installment.loan.customer_id,
-                 'installment_number': installment.number, 'due_date': installment.due_date.isoformat(),
-                 'outstanding': str(amount), 'channel': 'IN_APP'}
+        actor=actor, action=action, entity='Loan', entity_id=str(loan.pk),
+        details={'loan_number': loan.display_loan_id, 'remaining_principal': str(principal_remaining),
+                 'maturity_date': installment.due_date.isoformat(), 'channel': 'IN_APP'}
     )
     return True
+
 
 @transaction.atomic
 def sync_loan_repayment_status(loan):
     """Keep the persisted loan status aligned with its verified payment ledger.
 
     Pending/rejected payments do not reduce the balance. A loan is marked
-    COMPLETED only when verified payments settle the full contract amount.
+    COMPLETED only when verified payments clear remaining principal and accrued interest.
     """
     locked = Loan.objects.select_for_update().get(pk=loan.pk)
     if locked.status in ('SUSPENDED', 'CLOSED'):

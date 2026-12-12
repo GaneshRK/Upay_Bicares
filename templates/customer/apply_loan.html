@@ -61,10 +61,10 @@
         {% endfor %}
       </div>
       <hr class="my-4">
-      <div class="mb-3"><h5 class="mb-1">05. Identity details and documents</h5><p class="text-muted small mb-0">Aadhaar and PAN numbers are optional. Upload supporting documents if available.</p></div>
+      <div class="mb-3"><h5 class="mb-1">05. Identity details and documents</h5><p class="text-muted small mb-0">Upload both Aadhaar Card Image and PAN Card Image. Both files are required; no other documents are needed.</p></div>
       <div class="row g-3">
         {% for field in form %}
-          {% if field.name == 'aadhaar_number' or field.name == 'pan_number' or field.name == 'identity_document' or field.name == 'address_document' or field.name == 'income_document' %}
+          {% if field.name == 'identity_document' or field.name == 'address_document' %}
           <div class="col-md-6"><label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% if field.help_text %}<div class="form-text">{{ field.help_text }}</div>{% endif %}{% if field.errors %}<div class="text-danger small">{{ field.errors|striptags }}</div>{% endif %}</div>
           {% endif %}
         {% endfor %}

@@ -42,7 +42,6 @@ class CollectorCreationForm(IndianMobileNumberMixin, forms.Form):
     phone = forms.CharField(max_length=20, label='Mobile number', widget=forms.TextInput(attrs={'class': 'form-control', 'type': 'tel', 'inputmode': 'tel', 'placeholder': '+91 9876543210'}))
     password = forms.CharField(min_length=8, label='Temporary password', widget=forms.PasswordInput(attrs={'class': 'form-control', 'autocomplete': 'new-password'}))
     confirm_password = forms.CharField(min_length=8, label='Confirm temporary password', widget=forms.PasswordInput(attrs={'class': 'form-control', 'autocomplete': 'new-password'}))
-    group = forms.ModelChoiceField(queryset=CollectorGroup.objects.all().order_by('name'), required=False, empty_label='No group assigned', widget=forms.Select(attrs={'class': 'form-select'}))
     is_active = forms.BooleanField(required=False, initial=True, label='Account active')
 
     def clean_email(self):
@@ -160,9 +159,9 @@ class ApplicationForm(forms.ModelForm):
         model = LoanApplication
         fields = [
             'address', 'date_of_birth', 'employment_type', 'occupation', 'monthly_income',
-            'existing_loans', 'existing_loan_details', 'aadhaar_number', 'pan_number',
+            'existing_loans', 'existing_loan_details',
             'product', 'requested_amount', 'purpose',
-            'identity_document', 'address_document', 'income_document',
+            'identity_document', 'address_document',
         ]
         widgets = {
             'address': forms.Textarea(attrs={'rows': 3, 'autocomplete': 'street-address'}),
@@ -180,15 +179,22 @@ class ApplicationForm(forms.ModelForm):
         self.fields['product'].queryset = LoanProduct.objects.filter(active=True).order_by('name')
         for required_name in ('address', 'employment_type', 'occupation', 'monthly_income', 'purpose'):
             self.fields[required_name].required = True
+        self.fields['identity_document'].label = 'Aadhaar Card Image'
+        self.fields['identity_document'].required = True
+        self.fields['identity_document'].help_text = 'Upload one Aadhaar card image. JPG, JPEG or PNG; maximum 5 MB.'
+        self.fields['address_document'].label = 'PAN Card Image'
+        self.fields['address_document'].required = True
+        self.fields['address_document'].help_text = 'Upload one PAN card image. JPG, JPEG or PNG; maximum 5 MB.'
         for name, field in self.fields.items():
             field.widget.attrs.setdefault('class', 'form-control')
         self.fields['employment_type'].widget.attrs['class'] = 'form-select'
         self.fields['existing_loans'].widget.attrs['class'] = 'form-select'
         self.fields['product'].widget.attrs['class'] = 'form-select'
-        for name in ('identity_document', 'address_document', 'income_document'):
-            self.fields[name].required = False
-            self.fields[name].help_text = 'PDF, JPG, JPEG or PNG; maximum 5 MB.'
-            self.fields[name].widget.attrs.update({'accept': '.pdf,.jpg,.jpeg,.png'})
+        for name in ('identity_document', 'address_document'):
+            self.fields[name].widget.attrs.update({'accept': '.jpg,.jpeg,.png'})
+        self.fields.pop('aadhaar_number', None)
+        self.fields.pop('pan_number', None)
+        self.fields.pop('income_document', None)
         if customer:
             self.initial.setdefault('address', customer.address)
 
@@ -219,16 +225,15 @@ class ApplicationForm(forms.ModelForm):
     def _validate_upload(self, uploaded):
         if not uploaded:
             return uploaded
-        allowed = {'.pdf', '.jpg', '.jpeg', '.png'}
+        allowed = {'.jpg', '.jpeg', '.png'}
         suffix = Path(uploaded.name).suffix.lower()
         if suffix not in allowed:
-            raise forms.ValidationError('Only PDF, JPG, JPEG and PNG files are accepted.')
+            raise forms.ValidationError('Only JPG, JPEG and PNG images are accepted.')
         if uploaded.size > 5 * 1024 * 1024:
             raise forms.ValidationError('Each document must be 5 MB or smaller.')
         head = uploaded.read(8)
         uploaded.seek(0)
         valid = (
-            (suffix == '.pdf' and head.startswith(b'%PDF-')) or
             (suffix in {'.jpg', '.jpeg'} and head.startswith(b'\xff\xd8\xff')) or
             (suffix == '.png' and head.startswith(b'\x89PNG\r\n\x1a\n'))
         )
@@ -283,7 +288,7 @@ class PaymentForm(forms.ModelForm):
     def __init__(self, *args, user=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.user = user
-        loans = Loan.objects.filter(status='ACTIVE').select_related('customer').order_by('id')
+        loans = Loan.objects.filter(status__in=['ACTIVE', 'COMPLETED']).select_related('customer').order_by('id')
         if user and user.role == 'COLLECTOR':
             # A Collector may record collections only for loans explicitly assigned to them.
             loans = loans.filter(assigned_collector=user)
@@ -313,7 +318,7 @@ class PaymentForm(forms.ModelForm):
         loan = cleaned.get('loan')
         amount = cleaned.get('amount')
         if loan and amount is not None:
-            if loan.status != 'ACTIVE':
+            if loan.status not in ('ACTIVE', 'COMPLETED'):
                 self.add_error('loan', 'Only active loans can receive payments.')
             elif amount > loan.balance:
                 self.add_error('amount', f'Payment cannot exceed the outstanding balance of ₹{loan.balance:.2f}.')
@@ -321,43 +326,54 @@ class PaymentForm(forms.ModelForm):
 
 
 class ApplicationReviewForm(forms.ModelForm):
+    proposed_installment_amount = forms.DecimalField(
+        max_digits=12, decimal_places=2, required=False, disabled=True,
+        label="Calculated average installment amount (₹)",
+        widget=forms.NumberInput(attrs={"class": "form-control", "step": "0.01", "readonly": "readonly"}),
+    )
+
     class Meta:
         model = LoanApplication
-        fields = ['proposed_amount', 'proposed_interest_rate', 'proposed_frequency', 'proposed_duration', 'proposed_installment_amount', 'proposed_first_due_date']
+        fields = ['proposed_amount', 'proposed_interest_rate', 'proposed_frequency', 'proposed_duration', 'proposed_first_due_date']
         widgets = {
             'proposed_amount': forms.NumberInput(attrs={'class': 'form-control', 'min': '1', 'step': '0.01'}),
-            'proposed_interest_rate': forms.NumberInput(attrs={'class': 'form-control', 'min': '0', 'max': '100', 'step': '0.01'}),
+            'proposed_interest_rate': forms.NumberInput(attrs={'class': 'form-control', 'min': '0', 'step': '0.01'}),
             'proposed_frequency': forms.Select(attrs={'class': 'form-select'}),
             'proposed_duration': forms.NumberInput(attrs={'class': 'form-control', 'min': '1', 'max': '520', 'step': '1'}),
-            'proposed_installment_amount': forms.NumberInput(attrs={'class': 'form-control', 'min': '0.01', 'step': '0.01'}),
             'proposed_first_due_date': forms.DateInput(attrs={'class': 'form-control', 'type': 'date'}),
         }
         labels = {
-            'proposed_amount': 'Proposed principal (₹)',
-            'proposed_interest_rate': 'Proposed annual interest rate (%)',
-            'proposed_frequency': 'Proposed repayment frequency',
-            'proposed_duration': 'Number of installments',
-            'proposed_installment_amount': 'Installment amount (₹)',
-            'proposed_first_due_date': 'First installment due date',
+            'proposed_amount': 'Approved principal amount (₹)',
+            'proposed_interest_rate': 'Weekly interest amount (₹)',
+            'proposed_frequency': 'Repayment frequency',
+            'proposed_duration': 'Number of weeks / installments',
+            'proposed_first_due_date': 'Loan start / first due date',
         }
 
     def clean(self):
         cleaned = super().clean()
-        amount = cleaned.get('proposed_amount')
-        rate = cleaned.get('proposed_interest_rate')
+        principal = cleaned.get('proposed_amount')
+        weekly_interest = cleaned.get('proposed_interest_rate')
         duration = cleaned.get('proposed_duration')
-        installment_amount = cleaned.get('proposed_installment_amount')
-        if amount is not None and amount <= 0:
-            self.add_error('proposed_amount', 'Proposed amount must be greater than zero.')
-        if rate is not None and (rate < 0 or rate > 100):
-            self.add_error('proposed_interest_rate', 'Interest rate must be between 0 and 100%.')
+        if principal is not None and principal <= 0:
+            self.add_error('proposed_amount', 'Principal amount must be greater than zero.')
+        if weekly_interest is not None and weekly_interest < 0:
+            self.add_error('proposed_interest_rate', 'Weekly interest amount cannot be negative.')
         if duration is not None and not 1 <= duration <= 520:
             self.add_error('proposed_duration', 'Duration must be between 1 and 520 installments.')
-        if installment_amount is not None and installment_amount <= 0:
-            self.add_error('proposed_installment_amount', 'Installment amount must be greater than zero.')
-        if amount is not None and duration is not None and installment_amount is not None and installment_amount * duration < amount:
-            self.add_error('proposed_installment_amount', 'Installment amount × duration must cover the approved purchase amount.')
+        if principal is not None and weekly_interest is not None and duration:
+            total_payable = (principal + (weekly_interest * duration)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            average = (total_payable / duration).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            cleaned['proposed_installment_amount'] = average
         return cleaned
+
+    def save(self, commit=True):
+        instance = super().save(commit=False)
+        instance.proposed_installment_amount = self.cleaned_data.get('proposed_installment_amount')
+        if commit:
+            instance.save()
+            self.save_m2m()
+        return instance
 
 
 class ApplicationReviewNoteForm(forms.Form):
@@ -425,9 +441,9 @@ class CashCollectionForm(forms.Form):
 class LoanModificationForm(forms.Form):
     """Validate a complete replacement repayment plan; payments are reallocated FIFO."""
     principal = forms.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.01"), label="Principal amount (₹)")
-    total_interest = forms.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.00"), label="Total interest (₹)")
+    total_interest = forms.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.00"), label="Weekly interest amount (₹)")
     total_payable = forms.DecimalField(max_digits=12, decimal_places=2, required=False, disabled=True, label="Calculated total payable (₹)")
-    interest_method = forms.ChoiceField(choices=[("FLAT", "Flat"), ("REDUCING", "Reducing balance")], label="Interest calculation method")
+    interest_method = forms.ChoiceField(choices=[("FLAT", "Flat")], widget=forms.HiddenInput(), initial="FLAT")
     start_date = forms.DateField(label="Loan start date", widget=forms.DateInput(attrs={"type": "date"}))
     frequency = forms.ChoiceField(choices=[("WEEKLY", "Weekly"), ("MONTHLY", "Monthly")], label="Installment frequency")
     duration = forms.IntegerField(min_value=1, max_value=520, label="Total number of installments")
@@ -437,6 +453,8 @@ class LoanModificationForm(forms.Form):
         super().__init__(*args, **kwargs)
         self.loan = loan
         self.first_due_date = None
+        if loan is not None:
+            self.fields["total_interest"].label = ("Weekly interest amount (₹)" if loan.frequency == "WEEKLY" else "Per-installment interest amount (₹)")
         if loan is not None and not self.is_bound:
             ordered_rows = loan.installments.filter(is_current=True, scheduled_amount__gt=0).order_by("due_date", "number")
             next_row = next((row for row in ordered_rows if row.outstanding > 0), None)
@@ -444,7 +462,8 @@ class LoanModificationForm(forms.Form):
                 next_row = ordered_rows.last()
             self.first_due_date = next_row.due_date if next_row else None
             self.initial.update({
-                "principal": loan.principal, "total_interest": loan.total_interest,
+                "principal": loan.principal,
+                "total_interest": (loan.total_interest / max(1, loan.duration)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
                 "total_payable": loan.total_payable, "interest_method": loan.interest_method,
                 "start_date": loan.start_date, "frequency": loan.frequency,
                 "duration": loan.duration,
@@ -453,10 +472,17 @@ class LoanModificationForm(forms.Form):
 
     def clean(self):
         cleaned = super().clean()
-        principal, interest, duration = cleaned.get("principal"), cleaned.get("total_interest"), cleaned.get("duration")
-        if principal is None or interest is None or duration is None:
+        principal, weekly_interest, duration = cleaned.get("principal"), cleaned.get("total_interest"), cleaned.get("duration")
+        if principal is None or weekly_interest is None or duration is None:
             return cleaned
-        payout = (principal + interest).quantize(Decimal("0.01"))
+        if self.loan is not None:
+            cleaned["interest_method"] = self.loan.interest_method
+        else:
+            cleaned["interest_method"] = "FLAT"
+        total_interest = (weekly_interest * duration).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        payout = (principal + total_interest).quantize(Decimal("0.01"))
+        cleaned["weekly_interest_amount"] = weekly_interest
+        cleaned["total_interest"] = total_interest
         cleaned["total_payable"] = payout
         cleaned["installment_amount"] = (payout / duration).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         if self.loan is not None:

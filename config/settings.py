@@ -9,7 +9,7 @@ DEBUG = os.getenv('DEBUG', 'False').lower() == 'true'
 DUMMY_CHECKOUT_ENABLED = False
 if not DEBUG and SECRET_KEY in ('dev-only-change-me', 'replace-this-with-a-long-random-secret'):
     raise RuntimeError('Set a unique SECRET_KEY in the environment before running with DEBUG=False.')
-ALLOWED_HOSTS = [x.strip() for x in os.getenv('ALLOWED_HOSTS', '127.0.0.1,localhost').split(',') if x.strip()]
+ALLOWED_HOSTS = [x.strip() for x in os.getenv('ALLOWED_HOSTS', '127.0.0.1,localhost,192.168.102.126,10.224.57.126').split(',') if x.strip()]
 INSTALLED_APPS=['django.contrib.admin','django.contrib.auth','django.contrib.contenttypes','django.contrib.sessions','django.contrib.messages','django.contrib.staticfiles','django.contrib.humanize','apps.core']
 MIDDLEWARE=['django.middleware.security.SecurityMiddleware','django.contrib.sessions.middleware.SessionMiddleware','django.middleware.common.CommonMiddleware','django.middleware.csrf.CsrfViewMiddleware','django.contrib.auth.middleware.AuthenticationMiddleware','apps.core.middleware.PasswordChangeRequiredMiddleware','apps.core.middleware.SystemConfigurationMiddleware','apps.core.middleware.SecurityAuditMiddleware','django.contrib.messages.middleware.MessageMiddleware','django.middleware.clickjacking.XFrameOptionsMiddleware']
 ROOT_URLCONF='config.urls'
@@ -26,6 +26,11 @@ MEDIA_URL='/media/'; MEDIA_ROOT=BASE_DIR/'media'
 DEFAULT_AUTO_FIELD='django.db.models.BigAutoField'
 LOGIN_URL='/accounts/login/'; LOGIN_REDIRECT_URL='/dashboard/'; LOGOUT_REDIRECT_URL='/'
 SESSION_COOKIE_HTTPONLY = True
+# Keep signed-in sessions persistent across browser restarts; logout remains explicit.
+SESSION_COOKIE_AGE = 60 * 60 * 24 * 30
+SESSION_EXPIRE_AT_BROWSER_CLOSE = False
+SESSION_SAVE_EVERY_REQUEST = True
+DEVELOPER_WEBSITE_URL = os.getenv('DEVELOPER_WEBSITE_URL', '').strip()
 CSRF_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SECURE = not DEBUG
 CSRF_COOKIE_SECURE = not DEBUG

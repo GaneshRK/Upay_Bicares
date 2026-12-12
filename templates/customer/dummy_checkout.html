@@ -13,7 +13,7 @@
   <div class="col-lg-7 col-xl-6">
     <section class="panel">
       <div class="d-flex justify-content-between align-items-start gap-3 flex-wrap">
-        <div><div class="small muted">UPAY BICARES</div><h4 class="mb-1">Payment Summary</h4><div class="small muted">Loan LN{{ payment.loan_id|stringformat:'06d' }}</div></div>
+        <div><div class="small muted">UPAY BICARES</div><h4 class="mb-1">Payment Summary</h4><div class="small muted">Loan {{ payment.loan.display_loan_id }}</div></div>
         <span class="badge bg-info text-dark">Simulation Only</span>
       </div>
       <hr>
