@@ -9,7 +9,7 @@ DEBUG = os.getenv('DEBUG', 'False').lower() == 'true'
 DUMMY_CHECKOUT_ENABLED = False
 if not DEBUG and SECRET_KEY in ('dev-only-change-me', 'replace-this-with-a-long-random-secret'):
     raise RuntimeError('Set a unique SECRET_KEY in the environment before running with DEBUG=False.')
-ALLOWED_HOSTS = [x.strip() for x in os.getenv('ALLOWED_HOSTS', '127.0.0.1,localhost,192.168.102.126,10.224.57.126').split(',') if x.strip()]
+ALLOWED_HOSTS = [x.strip() for x in os.getenv('ALLOWED_HOSTS', '127.0.0.1,localhost,192.168.102.126,10.195.168.126').split(',') if x.strip()]
 INSTALLED_APPS=['django.contrib.admin','django.contrib.auth','django.contrib.contenttypes','django.contrib.sessions','django.contrib.messages','django.contrib.staticfiles','django.contrib.humanize','apps.core']
 MIDDLEWARE=['django.middleware.security.SecurityMiddleware','django.contrib.sessions.middleware.SessionMiddleware','django.middleware.common.CommonMiddleware','django.middleware.csrf.CsrfViewMiddleware','django.contrib.auth.middleware.AuthenticationMiddleware','apps.core.middleware.PasswordChangeRequiredMiddleware','apps.core.middleware.SystemConfigurationMiddleware','apps.core.middleware.SecurityAuditMiddleware','django.contrib.messages.middleware.MessageMiddleware','django.middleware.clickjacking.XFrameOptionsMiddleware']
 ROOT_URLCONF='config.urls'

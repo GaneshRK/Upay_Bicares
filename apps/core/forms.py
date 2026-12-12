@@ -174,17 +174,18 @@ class ApplicationForm(forms.ModelForm):
             'pan_number': forms.TextInput(attrs={'maxlength': '10', 'style': 'text-transform:uppercase', 'placeholder': 'Optional – ABCDE1234F'}),
         }
 
-    def __init__(self, *args, customer=None, **kwargs):
+    def __init__(self, *args, customer=None, previous_application=None, **kwargs):
         super().__init__(*args, **kwargs)
+        self.previous_application = previous_application
         self.fields['product'].queryset = LoanProduct.objects.filter(active=True).order_by('name')
         for required_name in ('address', 'employment_type', 'occupation', 'monthly_income', 'purpose'):
             self.fields[required_name].required = True
         self.fields['identity_document'].label = 'Aadhaar Card Image'
-        self.fields['identity_document'].required = True
-        self.fields['identity_document'].help_text = 'Upload one Aadhaar card image. JPG, JPEG or PNG; maximum 5 MB.'
+        self.fields['identity_document'].required = not bool(previous_application and previous_application.identity_document)
+        self.fields['identity_document'].help_text = 'Upload a new Aadhaar image only if you want to replace the saved document. JPG, JPEG or PNG; maximum 5 MB.'
         self.fields['address_document'].label = 'PAN Card Image'
-        self.fields['address_document'].required = True
-        self.fields['address_document'].help_text = 'Upload one PAN card image. JPG, JPEG or PNG; maximum 5 MB.'
+        self.fields['address_document'].required = not bool(previous_application and previous_application.address_document)
+        self.fields['address_document'].help_text = 'Upload a new PAN image only if you want to replace the saved document. JPG, JPEG or PNG; maximum 5 MB.'
         for name, field in self.fields.items():
             field.widget.attrs.setdefault('class', 'form-control')
         self.fields['employment_type'].widget.attrs['class'] = 'form-select'

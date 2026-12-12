@@ -22,7 +22,16 @@
     <form method="post" enctype="multipart/form-data" class="panel p-4 p-lg-5">
       {% csrf_token %}
       {% if form.non_field_errors %}<div class="alert alert-danger">{{ form.non_field_errors }}</div>{% endif %}
-      <div class="mb-4"><h5 class="mb-1">01. Personal details</h5><p class="text-muted small mb-0">Confirm your residential address and date of birth.</p></div>
+      <div class="mb-4"><h5 class="mb-1">01. Existing loans</h5><p class="text-muted small mb-0">Tell us about your current loan obligations.</p></div>
+      <div class="row g-3">
+        {% for field in form %}
+          {% if field.name == 'existing_loans' or field.name == 'existing_loan_details' %}
+          <div class="col-md-6"><label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% if field.errors %}<div class="text-danger small">{{ field.errors|striptags }}</div>{% endif %}</div>
+          {% endif %}
+        {% endfor %}
+      </div>
+      <hr class="my-4">
+      <div class="mb-3"><h5 class="mb-1">02. Personal details</h5><p class="text-muted small mb-0">Confirm your residential address and date of birth.</p></div>
       <div class="row g-3">
         {% for field in form %}
           {% if field.name == 'address' or field.name == 'date_of_birth' %}
@@ -34,7 +43,7 @@
         {% endfor %}
       </div>
       <hr class="my-4">
-      <div class="mb-3"><h5 class="mb-1">02. Employment and income</h5><p class="text-muted small mb-0">Provide accurate information for eligibility assessment.</p></div>
+      <div class="mb-3"><h5 class="mb-1">03. Employment and income</h5><p class="text-muted small mb-0">Provide accurate information for eligibility assessment.</p></div>
       <div class="row g-3">
         {% for field in form %}
           {% if field.name == 'employment_type' or field.name == 'occupation' or field.name == 'monthly_income' %}
@@ -43,16 +52,7 @@
         {% endfor %}
       </div>
       <hr class="my-4">
-      <div class="mb-3"><h5 class="mb-1">03. Existing loans</h5><p class="text-muted small mb-0">Tell us if you currently have any other loan obligations.</p></div>
-      <div class="row g-3">
-        {% for field in form %}
-          {% if field.name == 'existing_loans' or field.name == 'existing_loan_details' %}
-          <div class="col-md-6"><label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% if field.errors %}<div class="text-danger small">{{ field.errors|striptags }}</div>{% endif %}</div>
-          {% endif %}
-        {% endfor %}
-      </div>
-      <hr class="my-4">
-      <div class="mb-3"><h5 class="mb-1">04. Loan requirements</h5><p class="text-muted small mb-0">Select the loan product and repayment schedule you are requesting.</p></div>
+      <div class="mb-3"><h5 class="mb-1">04. Loan requirements</h5><p class="text-muted small mb-0">Enter the details for the new loan you are requesting.</p></div>
       <div class="row g-3">
         {% for field in form %}
           {% if field.name == 'product' or field.name == 'requested_amount' or field.name == 'frequency' or field.name == 'duration' or field.name == 'purpose' %}
@@ -61,11 +61,19 @@
         {% endfor %}
       </div>
       <hr class="my-4">
-      <div class="mb-3"><h5 class="mb-1">05. Identity details and documents</h5><p class="text-muted small mb-0">Upload both Aadhaar Card Image and PAN Card Image. Both files are required; no other documents are needed.</p></div>
+      <div class="mb-3"><h5 class="mb-1">05. Identity details and documents</h5><p class="text-muted small mb-0">Review your saved documents or upload replacements.</p></div>
       <div class="row g-3">
         {% for field in form %}
           {% if field.name == 'identity_document' or field.name == 'address_document' %}
-          <div class="col-md-6"><label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% if field.help_text %}<div class="form-text">{{ field.help_text }}</div>{% endif %}{% if field.errors %}<div class="text-danger small">{{ field.errors|striptags }}</div>{% endif %}</div>
+          <div class="col-md-6">
+            <label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>
+            {% if field.name == 'identity_document' and previous_application.identity_document %}
+              <div class="saved-document-card mb-2"><i class="bi bi-file-earmark-check-fill text-success"></i><span><strong>Saved Aadhaar document</strong><small>{{ previous_application.identity_document.name|cut:"applications/identity/" }}</small></span><span class="saved-document-status">Available</span></div>
+            {% elif field.name == 'address_document' and previous_application.address_document %}
+              <div class="saved-document-card mb-2"><i class="bi bi-file-earmark-check-fill text-success"></i><span><strong>Saved PAN document</strong><small>{{ previous_application.address_document.name|cut:"applications/address/" }}</small></span><span class="saved-document-status">Available</span></div>
+            {% endif %}
+            {{ field }}{% if field.help_text %}<div class="form-text">{{ field.help_text }}</div>{% endif %}{% if field.errors %}<div class="text-danger small">{{ field.errors|striptags }}</div>{% endif %}
+          </div>
           {% endif %}
         {% endfor %}
       </div>

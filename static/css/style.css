@@ -397,3 +397,35 @@ input,select,textarea,button { max-width:100%; }
   .site-header .navbar-toggler { padding: 5px 7px; }
   .panel .btn, .page-head .btn { width: 100%; }
 }
+
+/* V12.9.2.1 – floating persistent navigation and saved KYC file display */
+.site-header {
+  position: fixed !important;
+  top: 10px;
+  left: 0;
+  right: 0;
+  width: 100%;
+  z-index: 1050;
+  padding-top: 0;
+  pointer-events: none;
+}
+.site-header .topbar { pointer-events: auto; }
+.app-shell { padding-top: 92px; }
+html { scroll-padding-top: 112px; }
+.saved-document-card {
+  display:flex; align-items:center; gap:.65rem; min-width:0;
+  padding:.7rem .8rem; border:1px solid #dcebd4; border-radius:10px;
+  background:#f6fbf3; color:#244b28; font-size:.82rem;
+}
+.saved-document-card > span:nth-child(2) { display:flex; flex-direction:column; min-width:0; }
+.saved-document-card small { color:#63766a; overflow-wrap:anywhere; }
+.saved-document-card > i { font-size:1.2rem; flex:0 0 auto; }
+.saved-document-status {
+  margin-left:auto; flex:0 0 auto; padding:.2rem .45rem; border-radius:20px;
+  background:#e2f3d9; color:#356d21; font-size:.68rem; font-weight:800;
+}
+@media (max-width: 767.98px) {
+  .site-header { top:7px; padding-left:7px; padding-right:7px; }
+  .app-shell { padding-top:82px; }
+  html { scroll-padding-top:96px; }
+}

@@ -737,10 +737,27 @@ def dummy_checkout_result(request, pk):
 @role_required('CUSTOMER')
 def apply_loan(request):
  customer = request.user
+ previous_application = LoanApplication.objects.filter(customer=customer).exclude(
+  status='CANCELLED'
+ ).order_by('-created_at', '-pk').first()
+ previous_initial = {}
+ if previous_application:
+  # Reuse applicant details and KYC files, but never copy the previous loan request.
+  for field_name in (
+   'address', 'date_of_birth', 'employment_type', 'occupation', 'monthly_income',
+   'existing_loans', 'existing_loan_details',
+  ):
+   previous_initial[field_name] = getattr(previous_application, field_name)
  if request.method == 'POST':
-  form = ApplicationForm(request.POST, request.FILES, customer=customer)
+  form = ApplicationForm(request.POST, request.FILES, customer=customer,
+                         previous_application=previous_application)
   if form.is_valid():
    application = form.save(commit=False)
+   if previous_application:
+    if not request.FILES.get('identity_document') and previous_application.identity_document:
+     application.identity_document.name = previous_application.identity_document.name
+    if not request.FILES.get('address_document') and previous_application.address_document:
+     application.address_document.name = previous_application.address_document.name
    application.customer = customer
    application.applicant_name = customer.get_full_name().strip() or customer.username
    application.applicant_email = customer.email
@@ -760,12 +777,12 @@ def apply_loan(request):
    messages.success(request, f'Loan application {application.application_id} submitted successfully.')
    return redirect('dashboard')
  else:
-  form = ApplicationForm(customer=customer, initial={
-   'address': customer.address,
-   'occupation': '',
-  })
+  initial = {'address': customer.address, 'occupation': ''}
+  initial.update(previous_initial)
+  form = ApplicationForm(customer=customer, previous_application=previous_application,
+                         initial=initial)
  return render(request, 'customer/apply_loan.html', {
-  'form': form, 'customer': customer,
+  'form': form, 'customer': customer, 'previous_application': previous_application,
   'heading': 'Loan application',
   'subtitle': 'Review your details and provide the information required for your loan request.'
  })

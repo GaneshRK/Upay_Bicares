@@ -1,3 +1,0 @@
-UPAY BICARES v12.8.1 – Pre-deployment review package
-Base: v12.8.0 Stage 7
-Status: Review package; not a production-complete PhonePe/KYC release.
