@@ -62,6 +62,46 @@ class RepaymentMathTests(unittest.TestCase):
         self.assertEqual(next_week['current_outstanding'], Decimal("167.00"))
         self.assertEqual(next_week['weekly_installment_amount'], Decimal("167.00"))
 
+    def test_weekly_interest_revisions_only_apply_from_effective_week(self):
+        start = date(2026, 1, 6)
+        due_dates = [start + timedelta(days=7 * i) for i in range(10)]
+        first_eight_rates = [Decimal("175.00"), Decimal("175.00")] + [Decimal("262.00")] * 6
+        first_eight_payments = [
+            (week + 1, Decimal("500.00"), due_dates[week]) for week in range(8)
+        ]
+        first_eight = interest_first_payment_ledger(
+            first_eight_payments, due_dates, first_eight_rates + [Decimal("262.00")] * 2,
+            Decimal("5000.00"), principal_components=[Decimal("500.00")] * 10,
+            as_of=due_dates[7],
+        )
+        splits = first_eight['payment_splits']
+        self.assertEqual(splits[1]['interest_paid'], '175.00')
+        self.assertEqual(splits[2]['interest_paid'], '175.00')
+        self.assertEqual(splits[3]['interest_paid'], '262.00')
+        self.assertEqual(splits[3]['principal_reduction'], '238.00')
+        self.assertEqual(first_eight['principal_remaining'], Decimal('2922.00'))
+
+        # At week 9 the rate changes again to ₹300. Restore the exact historical
+        # per-week interest paid from frozen snapshots, then apply the new rate.
+        frozen_interest_paid = [Decimal('0.00')] * 10
+        for split in splits.values():
+            for period in split['interest_periods']:
+                index = int(period['week']) - 1
+                frozen_interest_paid[index] += Decimal(period['amount'])
+        revised_rates = [Decimal('175.00'), Decimal('175.00')] + [Decimal('262.00')] * 6 + [Decimal('300.00')] * 2
+        week_nine = interest_first_payment_ledger(
+            [(9, Decimal('500.00'), due_dates[8])], due_dates, revised_rates,
+            Decimal('5000.00'), principal_components=[Decimal('500.00')] * 10,
+            as_of=due_dates[8], starting_principal_remaining=first_eight['principal_remaining'],
+            starting_interest_paid=frozen_interest_paid, frozen_splits=splits,
+        )
+        self.assertEqual(week_nine['payment_splits'][9]['interest_paid'], '300.00')
+        self.assertEqual(week_nine['payment_splits'][9]['principal_reduction'], '200.00')
+        self.assertEqual(revised_rates[0], Decimal('175.00'))
+        self.assertEqual(revised_rates[1], Decimal('175.00'))
+        self.assertTrue(all(rate == Decimal('262.00') for rate in revised_rates[2:8]))
+        self.assertEqual(revised_rates[8], Decimal('300.00'))
+
     def test_next_payment_clears_final_interest_and_remaining_principal(self):
         start = date(2026, 12, 5)
         due_dates = [start + timedelta(days=7 * i) for i in range(5)]

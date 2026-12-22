@@ -254,3 +254,130 @@ def sync_loan_repayment_status(loan):
         locked.status = new_status
     return locked.status
 
+
+
+def weekly_collection_status(loan, installment):
+    """Return actual received-week totals without moving payments between weeks."""
+    from .financial_ledger import payment_received_date
+    from .models import Payment
+
+    step_days = 7 if loan.frequency == 'WEEKLY' else 30
+    paid = Decimal('0.00')
+    for payment in Payment.objects.filter(loan=loan, status='VERIFIED').order_by('created_at', 'pk'):
+        received = payment_received_date(payment)
+        received_week = max(1, ((received - loan.start_date).days // step_days) + 1)
+        installment_week = max(1, ((installment.due_date - loan.start_date).days // step_days) + 1)
+        if received_week == installment_week:
+            paid += money(payment.amount)
+    due = money(installment.scheduled_amount)
+    balance = max(Decimal('0.00'), money(due - paid))
+    if balance <= 0:
+        status = 'Paid'
+    elif paid > 0:
+        status = 'Partial Paid'
+    else:
+        status = 'Unpaid'
+    return {'due': due, 'paid': money(paid), 'balance': balance, 'status': status}
+
+
+def update_weekly_collection_notifications(loan, received_date=None):
+    """Create or refresh Admin/Collector status notifications after verification."""
+    from .models import Notification, User
+    from .financial_ledger import payment_received_date
+    if received_date is None:
+        latest = loan.payments.filter(status='VERIFIED').order_by('-verified_at', '-pk').first()
+        if not latest:
+            return 0
+        received_date = payment_received_date(latest)
+    step_days = 7 if loan.frequency == 'WEEKLY' else 30
+    week_number = max(1, ((received_date - loan.start_date).days // step_days) + 1)
+    installment = next((
+        row for row in loan.installments.all().order_by('-is_current', '-schedule_version', 'due_date')
+        if max(1, ((row.due_date - loan.start_date).days // step_days) + 1) == week_number
+    ), None)
+    if not installment:
+        return 0
+    snapshot = weekly_collection_status(loan, installment)
+    title = f"Week {week_number} · {loan.display_loan_id} · {snapshot['status']}"
+    customer_name = loan.customer.get_full_name() or loan.customer.username
+    message = (
+        f"Payment status updated after verification.\nCustomer: {customer_name} ({loan.customer.display_id})\n"
+        f"Loan: {loan.display_loan_id}\nWeek: {week_number}\n"
+        f"Due: ₹{snapshot['due']:.2f} | Paid: ₹{snapshot['paid']:.2f} | "
+        f"Balance: ₹{snapshot['balance']:.2f}."
+    )
+    recipients = set(User.objects.filter(role='ADMIN', is_active=True).values_list('pk', flat=True))
+    if loan.assigned_collector_id:
+        recipients.add(loan.assigned_collector_id)
+    updated = 0
+    marker = f"Week {week_number} · {loan.display_loan_id} ·"
+    for recipient_id in recipients:
+        existing = Notification.objects.filter(user_id=recipient_id, title__contains=marker)
+        if existing.exists():
+            updated += existing.update(title=title, message=message)
+        else:
+            Notification.objects.create(user_id=recipient_id, title=title, message=message)
+            updated += 1
+    return updated
+
+
+def send_weekly_collection_notifications(phase, today=None, actor=None):
+    """Send due-day collection notifications at midnight, 5 PM and 10 PM.
+
+    Invoke this command from the server scheduler at each exact local time.
+    Each phase is idempotent for a loan and due date.
+    """
+    from .models import AuditLog, Loan, Notification, User
+
+    if phase not in ('midnight', '17', '22'):
+        raise ValidationError('phase must be midnight, 17 or 22.')
+    today = today or timezone.localdate()
+    due_rows = Installment.objects.select_related(
+        'loan__customer', 'loan__assigned_collector'
+    ).filter(
+        is_current=True, due_date=today,
+        loan__status__in=('ACTIVE', 'COMPLETED')
+    ).order_by('loan_id', 'number')
+    sent = 0
+    checked = 0
+    for installment in due_rows:
+        loan = installment.loan
+        snapshot = weekly_collection_status(loan, installment)
+        checked += 1
+        # 5 PM and 10 PM are reminders only for unpaid or partial accounts.
+        if phase != 'midnight' and snapshot['status'] == 'Paid':
+            continue
+        audit_key = f'{loan.pk}:{today.isoformat()}:{phase}'
+        action = f'WEEKLY_COLLECTION_NOTIFICATION_{phase.upper()}'
+        if AuditLog.objects.filter(action=action, entity='WeeklyCollection', entity_id=audit_key).exists():
+            continue
+        recipients = set(User.objects.filter(role='ADMIN', is_active=True).values_list('pk', flat=True))
+        if loan.assigned_collector_id:
+            recipients.add(loan.assigned_collector_id)
+        customer_name = loan.customer.get_full_name() or loan.customer.username
+        step_days = 7 if loan.frequency == 'WEEKLY' else 30
+        week_number = max(1, ((installment.due_date - loan.start_date).days // step_days) + 1)
+        title = f"Week {week_number} · {loan.display_loan_id} · {snapshot['status']}"
+        phase_label = {'midnight': 'Due-day opening', '17': '5 PM collection reminder', '22': '10 PM final reminder'}[phase]
+        message = (
+            f"{phase_label}\nCustomer: {customer_name} ({loan.customer.display_id})\n"
+            f"Loan: {loan.display_loan_id}\nDue date: {today.isoformat()}\n"
+            f"Week: {week_number}\nDue: ₹{snapshot['due']:.2f}\n"
+            f"Paid: ₹{snapshot['paid']:.2f}\nBalance: ₹{snapshot['balance']:.2f}\n"
+            f"Status: {snapshot['status']}."
+        )
+        for recipient_id in recipients:
+            Notification.objects.create(user_id=recipient_id, title=title, message=message)
+            sent += 1
+        AuditLog.objects.create(
+            actor=actor, action=action, entity='WeeklyCollection', entity_id=audit_key,
+            details={
+                'loan_id': loan.pk, 'loan_number': loan.display_loan_id,
+                'customer_id': loan.customer_id, 'week': week_number,
+                'due_date': today.isoformat(), 'phase': phase,
+                'status': snapshot['status'], 'due': str(snapshot['due']),
+                'paid': str(snapshot['paid']), 'balance': str(snapshot['balance']),
+                'recipient_ids': sorted(recipients),
+            },
+        )
+    return {'checked': checked, 'sent': sent}

@@ -32,7 +32,21 @@ def build_loan_ledger(loan, as_of=None):
     from .models import Payment
 
     as_of = as_of or timezone.localdate()
-    rows = list(loan.installments.filter(is_current=True).order_by('due_date', 'number'))
+    current_rows = list(loan.installments.filter(is_current=True).order_by('due_date', 'number'))
+    # A revised contract starts at its effective first due date. Retain the
+    # earliest historical version for every earlier due date so past interest
+    # and principal components never inherit the new terms.
+    rows = list(current_rows)
+    if current_rows:
+        effective_date = current_rows[0].due_date
+        historical = list(
+            loan.installments.filter(is_current=False, due_date__lt=effective_date)
+            .order_by('due_date', 'schedule_version', 'pk')
+        )
+        by_due_date = {}
+        for row in historical:
+            by_due_date.setdefault(row.due_date, row)
+        rows = sorted(list(by_due_date.values()) + current_rows, key=lambda row: (row.due_date, row.number))
     if rows:
         due_dates = [row.due_date for row in rows]
         interest_values = [money(row.interest_component) for row in rows]
@@ -82,12 +96,32 @@ def build_loan_ledger(loan, as_of=None):
     historical_interest_paid = sum(
         (money(split.get('interest_paid', '0.00')) for split in frozen_splits.values()), ZERO
     )
-    starting_interest_paid = []
-    interest_credit = historical_interest_paid
-    for component in interest_values:
-        applied = min(money(component), interest_credit)
-        starting_interest_paid.append(applied)
-        interest_credit = money(interest_credit - applied)
+    # Restore the exact per-week interest allocation from the frozen snapshot.
+    # A later rate revision must never move already-paid interest to another week.
+    starting_interest_paid = [ZERO for _ in interest_values]
+    legacy_interest_credit = ZERO
+    for split in frozen_splits.values():
+        periods = split.get('interest_periods', []) if isinstance(split, dict) else []
+        if periods:
+            for period in periods:
+                try:
+                    week_index = int(period.get('week', 0)) - 1
+                    amount = money(period.get('amount', '0.00'))
+                    if 0 <= week_index < len(starting_interest_paid):
+                        starting_interest_paid[week_index] = money(starting_interest_paid[week_index] + amount)
+                except (TypeError, ValueError):
+                    continue
+        else:
+            # Backward compatibility for snapshots created before week-level
+            # interest allocation was stored.
+            legacy_interest_credit = money(legacy_interest_credit + money(split.get('interest_paid', '0.00')))
+    if legacy_interest_credit > ZERO:
+        for index, component in enumerate(interest_values):
+            applied = min(money(component - starting_interest_paid[index]), legacy_interest_credit)
+            starting_interest_paid[index] = money(starting_interest_paid[index] + applied)
+            legacy_interest_credit = money(legacy_interest_credit - applied)
+            if legacy_interest_credit <= ZERO:
+                break
 
     starting_paid_off_date = None
     if starting_principal_remaining <= 0 and historical_principal_paid > 0:

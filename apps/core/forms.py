@@ -440,7 +440,7 @@ class CashCollectionForm(forms.Form):
 
 
 class LoanModificationForm(forms.Form):
-    """Validate a complete replacement repayment plan; payments are reallocated FIFO."""
+    """Validate revised loan terms; the view preserves historical weeks and payments."""
     principal = forms.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.01"), label="Principal amount (₹)")
     total_interest = forms.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.00"), label="Weekly interest amount (₹)")
     total_payable = forms.DecimalField(max_digits=12, decimal_places=2, required=False, disabled=True, label="Calculated total payable (₹)")
@@ -462,9 +462,11 @@ class LoanModificationForm(forms.Form):
             if next_row is None:
                 next_row = ordered_rows.last()
             self.first_due_date = next_row.due_date if next_row else None
+            current_week_interest = (next_row.interest_component if next_row else
+                (loan.total_interest / max(1, loan.duration)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
             self.initial.update({
                 "principal": loan.principal,
-                "total_interest": (loan.total_interest / max(1, loan.duration)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
+                "total_interest": current_week_interest,
                 "total_payable": loan.total_payable, "interest_method": loan.interest_method,
                 "start_date": loan.start_date, "frequency": loan.frequency,
                 "duration": loan.duration,
@@ -487,9 +489,9 @@ class LoanModificationForm(forms.Form):
         cleaned["total_payable"] = payout
         cleaned["installment_amount"] = (payout / duration).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         if self.loan is not None:
-            verified_paid = self.loan.paid_amount or Decimal("0.00")
-            if payout < verified_paid:
-                self.add_error("total_interest", "Revised total payable cannot be less than verified payments already received.")
+            # The view validates against preserved historical interest plus the
+            # new rate for remaining weeks; this provisional full-term total is
+            # not a valid comparison after one or more interest revisions.
             current_rows = self.loan.installments.filter(is_current=True)
             ordered_rows = current_rows.filter(scheduled_amount__gt=0).order_by("due_date", "number")
             next_row = next((row for row in ordered_rows if row.outstanding > 0), None)

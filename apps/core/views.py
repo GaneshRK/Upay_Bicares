@@ -1540,6 +1540,9 @@ def verify_payment(request, pk):
   payment.save(update_fields=['status', 'verified_by', 'verified_at', 'notes'])
   try:
    allocate_payment(payment)
+   from .services import update_weekly_collection_notifications
+   from .financial_ledger import payment_received_date
+   update_weekly_collection_notifications(loan, payment_received_date(payment))
   except ValidationError as exc:
    transaction.set_rollback(True)
    messages.error(request, 'Payment could not be allocated: ' + '; '.join(exc.messages))
@@ -1647,6 +1650,8 @@ def modify_active_loan(request, pk):
     before_schedule = [{
         'installment_id': row.pk, 'number': row.number, 'due_date': str(row.due_date),
         'scheduled_amount': str(row.scheduled_amount),
+        'principal_component': str(row.principal_component),
+        'interest_component': str(row.interest_component),
         'paid': str(row.paid), 'outstanding': str(row.outstanding),
         'allocations': [{
             'payment_id': a.payment_id, 'amount': str(a.amount)
@@ -1657,53 +1662,70 @@ def modify_active_loan(request, pk):
         status='VERIFIED'
     ).order_by('created_at', 'pk'))
     verified_total = sum((payment.amount for payment in verified_payments), Decimal('0.00'))
-    if data['total_payable'] < verified_total:
+    # Determine the effective week before retiring the schedule. The principal
+    # balance is taken from the reconciled ledger, not reset to the original loan.
+    interval = 7 if data['frequency'] == 'WEEKLY' else 30
+    cursor = form.first_due_date or (data['start_date'] + timedelta(days=interval))
+    # Do not revise a week that has already passed or has a verified receipt.
+    # The new rate begins at the next still-future, not-yet-paid installment.
+    from .financial_ledger import payment_received_date
+    today = timezone.localdate()
+    received_week_numbers = {
+        max(1, ((payment_received_date(payment) - loan.start_date).days // interval) + 1)
+        for payment in verified_payments
+    }
+    while cursor < today or max(1, ((cursor - loan.start_date).days // interval) + 1) in received_week_numbers:
+        cursor += timedelta(days=interval)
+    first_new_week_number = max(1, ((cursor - loan.start_date).days // interval) + 1)
+    remaining_periods = int(data['duration']) - first_new_week_number + 1
+    if remaining_periods < 1:
+        messages.error(request, 'The revised duration must include the next unpaid week.')
+        return return_after_edit()
+
+    from .financial_ledger import build_loan_ledger, record_loan_ledger_snapshot
+    ledger_before_revision = build_loan_ledger(loan, as_of=timezone.localdate())
+    principal_remaining_at_revision = ledger_before_revision['principal_remaining']
+    # Keep the original interest charged for all weeks before the effective
+    # revision date. Only the remaining weeks receive the newly entered rate.
+    historical_rows = loan.installments.filter(due_date__lt=cursor).order_by('due_date', 'schedule_version', 'pk')
+    historical_interest_by_date = {}
+    for historical_row in historical_rows:
+        historical_interest_by_date.setdefault(historical_row.due_date, historical_row.interest_component)
+    historical_interest_total = sum(historical_interest_by_date.values(), Decimal('0.00'))
+    revised_weekly_interest = data['weekly_interest_amount'].quantize(Decimal('0.01'))
+    revised_future_interest = (revised_weekly_interest * remaining_periods).quantize(Decimal('0.01'))
+    revised_total_interest = (historical_interest_total + revised_future_interest).quantize(Decimal('0.01'))
+    contract_principal = loan.principal if verified_payments else data['principal']
+    revised_total_payable = (contract_principal + revised_total_interest).quantize(Decimal('0.01'))
+    if revised_total_payable < verified_total:
         messages.error(request, 'Revised total payable cannot be lower than the total verified payments received.')
         return return_after_edit()
 
-    # Retire, never delete, the previous schedule. Its installment and allocation
-    # rows remain available for audit and historical statements.
     # Freeze the old contract's verified payment splits before switching the
     # active schedule version; earlier transactions must not be reinterpreted.
-    from .financial_ledger import record_loan_ledger_snapshot
     record_loan_ledger_snapshot(loan, actor=request.user)
     Installment.objects.filter(loan=loan, is_current=True).update(is_current=False)
 
-    interval = 7 if data['frequency'] == 'WEEKLY' else 30
-    cursor = form.first_due_date or (data['start_date'] + timedelta(days=interval))
-    schedule_amounts = build_installment_amounts(data['total_payable'], data['duration'])
+    # Rebuild only the remaining weeks. Principal already repaid is not added
+    # back: the remaining principal is spread over the remaining contract weeks.
+    principal_parts = build_installment_amounts(principal_remaining_at_revision, remaining_periods)
     new_rows = []
-    weekly_interest_component = (data['total_interest'] / data['duration']).quantize(Decimal('0.01'))
-    for index, amount in enumerate(schedule_amounts):
-        interest_component = min(amount, weekly_interest_component)
+    for index, principal_component in enumerate(principal_parts):
+        interest_component = revised_weekly_interest
+        amount = (principal_component + interest_component).quantize(Decimal('0.01'))
         row = Installment.objects.create(
-            loan=loan, number=index + 1, schedule_version=new_version,
+            loan=loan, number=first_new_week_number + index, schedule_version=new_version,
             is_current=True, due_date=cursor, scheduled_amount=amount,
-            principal_component=(amount - interest_component).quantize(Decimal('0.01')),
+            principal_component=principal_component,
             interest_component=interest_component
         )
         new_rows.append(row)
         cursor += timedelta(days=interval)
 
-    # Reapply verified transactions in chronological FIFO order. A transaction
-    # can cover multiple installments; transaction records remain unchanged.
-    fifo_rows, payment_remaining = fifo_payment_allocations(
-        [(payment.pk, payment.amount) for payment in verified_payments],
-        [(row.pk, row.number, row.scheduled_amount) for row in new_rows]
-    )
-    payment_by_id = {payment.pk: payment for payment in verified_payments}
-    row_by_id = {row.pk: row for row in new_rows}
+    # Do not reallocate historical verified payments to the revised schedule.
+    # Old PaymentAllocation rows remain attached to their original immutable
+    # installment versions; new payments allocate only against the new version.
     allocation_audit = []
-    for payment_id, installment_id, installment_number, applied in fifo_rows:
-        PaymentAllocation.objects.create(
-            payment=payment_by_id[payment_id],
-            installment=row_by_id[installment_id],
-            amount=applied
-        )
-        allocation_audit.append({
-            'payment_id': payment_id, 'installment_number': installment_number,
-            'installment_id': installment_id, 'amount': str(applied)
-        })
 
     before = {
         'principal': str(loan.principal), 'total_interest': str(loan.total_interest),
@@ -1713,14 +1735,16 @@ def modify_active_loan(request, pk):
         'schedule_version': old_version, 'schedule': before_schedule,
     }
     revised_status = loan.status
-    if data['total_payable'] > verified_total and loan.status in ('COMPLETED', 'CLOSED'):
+    if revised_total_payable > verified_total and loan.status in ('COMPLETED', 'CLOSED'):
         revised_status = 'ACTIVE'
-    elif data['total_payable'] <= verified_total:
+    elif revised_total_payable <= verified_total:
         revised_status = 'COMPLETED'
     Loan.objects.filter(pk=loan.pk).update(
-        principal=data['principal'], total_interest=data['total_interest'],
-        total_payable=data['total_payable'],
-        interest_method=data['interest_method'], start_date=data['start_date'],
+        principal=contract_principal, total_interest=revised_total_interest,
+        total_payable=revised_total_payable,
+        interest_method=data['interest_method'],
+        # Keep the original loan start date as the permanent week-number anchor.
+        # Revised terms take effect from the separately selected first_due_date.
         duration=data['duration'], frequency=data['frequency'],
         current_schedule_version=new_version, status=revised_status
     )
@@ -1728,8 +1752,10 @@ def modify_active_loan(request, pk):
     record_loan_ledger_snapshot(loan, actor=request.user)
     after_schedule = [{
         'installment_id': row.pk, 'number': row.number, 'due_date': str(row.due_date),
-        'scheduled_amount': str(row.scheduled_amount), 'paid': str(row.paid),
-        'outstanding': str(row.outstanding)
+        'scheduled_amount': str(row.scheduled_amount),
+        'principal_component': str(row.principal_component),
+        'interest_component': str(row.interest_component),
+        'paid': str(row.paid), 'outstanding': str(row.outstanding)
     } for row in new_rows]
     if loan.application_id:
         next_live = next((row for row in new_rows if row.outstanding > 0), None)
@@ -1737,7 +1763,7 @@ def modify_active_loan(request, pk):
             proposed_amount=loan.principal, proposed_duration=loan.duration,
             proposed_frequency=loan.frequency,
             proposed_installment_amount=(next_live.scheduled_amount if next_live else data['installment_amount']),
-            proposed_interest_rate=data['weekly_interest_amount'],
+            proposed_interest_rate=revised_weekly_interest,
         )
     after = {
         'principal': str(loan.principal), 'total_interest': str(loan.total_interest),
@@ -1752,9 +1778,7 @@ def modify_active_loan(request, pk):
         details={
             'before': before, 'after': after, 'payment_reallocations': allocation_audit,
             'verified_payment_total': str(verified_total),
-            'unallocated_payment_credit': {
-                str(payment_id): str(amount) for payment_id, amount in payment_remaining.items() if amount > 0
-            },
+            'historical_allocations_reassigned': False,
             'old_schedule_retained': True, 'payment_transactions_unchanged': True,
             'actor_role': request.user.role, 'application_id': loan.application_id,
             'scope': ('assigned_groups' if request.user.role == 'COLLECTOR' and request.user.is_supervisor else 'assigned_collector' if request.user.role == 'COLLECTOR' else 'admin'),
@@ -1838,14 +1862,56 @@ def loan_statement(request, pk):
         allowed = request.user.role == 'ADMIN'
     if not allowed:
         return HttpResponseForbidden('You do not have access to this loan statement.')
-    installments = list(loan.installments.filter(is_current=True, scheduled_amount__gt=0).all())
     payments_qs = loan.payments.select_related('recorded_by', 'verified_by', 'receiving_collector').prefetch_related('allocations__installment').order_by('-created_at')
     payments_list = list(payments_qs)
-    from .financial_ledger import build_loan_ledger
+    from .financial_ledger import build_loan_ledger, payment_received_date
+    from types import SimpleNamespace
     statement_ledger = build_loan_ledger(loan, as_of=timezone.localdate())
+    # The statement's week status follows the actual received week, not legacy FIFO
+    # installment allocations. A catch-up payment is recorded in its receipt week.
+    received_by_week = {}
+    for verified_payment in statement_ledger['payments']:
+        received = payment_received_date(verified_payment)
+        step_days = 7 if loan.frequency == 'WEEKLY' else 30
+        week_number = max(1, ((received - loan.start_date).days // step_days) + 1)
+        received_by_week[week_number] = received_by_week.get(week_number, Decimal('0.00')) + verified_payment.amount
+    current_schedule_rows = list(loan.installments.filter(is_current=True, scheduled_amount__gt=0).order_by('due_date', 'number'))
+    schedule_rows = list(current_schedule_rows)
+    if current_schedule_rows:
+        effective_date = current_schedule_rows[0].due_date
+        historical_rows = loan.installments.filter(
+            is_current=False, due_date__lt=effective_date, scheduled_amount__gt=0
+        ).order_by('due_date', 'schedule_version', 'pk')
+        first_version_by_date = {}
+        for historical_row in historical_rows:
+            first_version_by_date.setdefault(historical_row.due_date, historical_row)
+        schedule_rows = sorted(
+            list(first_version_by_date.values()) + current_schedule_rows,
+            key=lambda row: (row.due_date, row.number)
+        )
+    installments = []
+    for schedule_row in schedule_rows:
+        schedule_week_number = max(1, ((schedule_row.due_date - loan.start_date).days // (7 if loan.frequency == 'WEEKLY' else 30)) + 1)
+        actual_paid = received_by_week.get(schedule_week_number, Decimal('0.00'))
+        outstanding = max(Decimal('0.00'), schedule_row.scheduled_amount - actual_paid)
+        if actual_paid >= schedule_row.scheduled_amount:
+            state = 'Paid'
+        elif actual_paid > 0:
+            state = 'Partial Paid'
+        elif schedule_row.due_date < timezone.localdate():
+            state = 'Overdue'
+        elif schedule_row.due_date == timezone.localdate():
+            state = 'Due'
+        else:
+            state = 'Upcoming'
+        installments.append(SimpleNamespace(number=schedule_week_number, due_date=schedule_row.due_date,
+            scheduled_amount=schedule_row.scheduled_amount, paid=actual_paid, outstanding=outstanding, status=state))
     for payment in payments_list:
         payment.financial_split = statement_ledger['payment_splits'].get(payment.pk, {})
         payment.bank_received_date = payment.financial_split.get('received_date') or (payment.verified_at.date().isoformat() if payment.verified_at else payment.created_at.date().isoformat())
+        received_day = parse_date(payment.bank_received_date) or timezone.localdate()
+        step_days = 7 if loan.frequency == 'WEEKLY' else 30
+        payment.received_week = max(1, ((received_day - loan.start_date).days // step_days) + 1)
     context = {
         'loan': loan, 'installments': installments,
         'can_modify_loan': (loan.status != 'CLOSED' and loan.balance > 0 and (request.user.role == 'ADMIN' or (request.user.role == 'COLLECTOR' and _collector_can(request.user, 'can_modify_terms') and loan.assigned_collector_id in _collector_loan_edit_scope_ids(request.user)))),
@@ -2135,6 +2201,75 @@ def reports(request):
         'pagination_query':querystring,
     })
     return render(request, 'shared/reports.html', data)
+
+
+@role_required('ADMIN')
+@require_POST
+def assign_account_collector(request, pk):
+    loan = get_object_or_404(Loan.objects.select_related('customer'), pk=pk)
+    collector = get_object_or_404(User, pk=request.POST.get('collector'), role='COLLECTOR', is_active=True)
+    previous_id = loan.assigned_collector_id
+    loan.assigned_collector = collector
+    loan.save(update_fields=['assigned_collector'])
+    Notification.objects.create(user=collector, title='Overdue account assigned', message=f'Admin assigned {loan.display_loan_id} for {loan.customer.get_full_name() or loan.customer.username} ({loan.customer.display_id}) to your collection follow-up.')
+    AuditLog.objects.create(actor=request.user, action='OVERDUE_ACCOUNT_ASSIGNED', entity='Loan', entity_id=str(loan.pk), details={'collector_id':collector.pk,'previous_collector_id':previous_id})
+    messages.success(request, f'{loan.display_loan_id} assigned to {collector.get_full_name() or collector.username}.')
+    return redirect('account_sheet')
+
+
+@role_required('ADMIN','COLLECTOR')
+@_collector_permission_required('can_view_assigned_accounts')
+def account_sheet(request):
+    """Customer-wise weekly collection register; payment is shown only in its actual received week."""
+    from .financial_ledger import build_loan_ledger, payment_received_date
+    loans = Loan.objects.select_related('customer','assigned_collector').all().order_by('customer__first_name','customer__last_name','pk')
+    if request.user.role == 'COLLECTOR':
+        loans = loans.filter(assigned_collector_id__in=_collector_team_ids(request.user))
+    q = (request.GET.get('q') or '').strip()[:120]
+    status_filter = (request.GET.get('payment_status') or 'all').lower()
+    month_filter = (request.GET.get('month') or '').strip()
+    if q:
+        loans = loans.filter(Q(customer__first_name__icontains=q)|Q(customer__last_name__icontains=q)|Q(customer__public_id__icontains=q)|Q(customer__phone__icontains=q))
+    rows = []
+    paid_count = unpaid_count = partial_count = 0
+    total_paid = total_interest = total_principal = Decimal('0.00')
+    for loan in loans.prefetch_related('payments'):
+        ledger = build_loan_ledger(loan, as_of=timezone.localdate())
+        weeks = {}
+        for payment in ledger['payments']:
+            split = ledger['payment_splits'].get(payment.pk, {})
+            received = payment_received_date(payment)
+            if month_filter and received.strftime('%Y-%m') != month_filter:
+                continue
+            step = 7 if loan.frequency == 'WEEKLY' else 30
+            week_no = max(1, ((received - loan.start_date).days // step) + 1)
+            bucket = weeks.setdefault(week_no, {'amount':Decimal('0.00'),'interest':Decimal('0.00'),'principal':Decimal('0.00'),'count':0,'dates':[]})
+            bucket['amount'] += payment.amount
+            bucket['interest'] += Decimal(split.get('interest_paid','0.00'))
+            bucket['principal'] += Decimal(split.get('principal_reduction','0.00'))
+            bucket['count'] += 1
+            bucket['dates'].append(received)
+        current_rows = list(loan.installments.filter(is_current=True).order_by('number'))
+        week_rows = []
+        for installment in current_rows:
+            bucket = weeks.get(installment.number, {})
+            amount = bucket.get('amount', Decimal('0.00'))
+            if amount >= installment.scheduled_amount:
+                state='PAID'; paid_count += 1
+            elif amount > 0:
+                state='PARTIAL'; partial_count += 1
+            else:
+                state='UNPAID'; unpaid_count += 1
+            week_rows.append({'number':installment.number,'due_date':installment.due_date,'scheduled':installment.scheduled_amount,'amount':amount,'interest':bucket.get('interest',Decimal('0.00')),'principal':bucket.get('principal',Decimal('0.00')),'status':state})
+        if status_filter in ('paid','unpaid','partial') and not any(w['status']==status_filter.upper() for w in week_rows):
+            continue
+        total_paid += sum((w['amount'] for w in week_rows),Decimal('0.00'))
+        total_interest += sum((w['interest'] for w in week_rows),Decimal('0.00'))
+        total_principal += sum((w['principal'] for w in week_rows),Decimal('0.00'))
+        rows.append({'loan':loan,'weeks':week_rows,'ledger':ledger})
+    return render(request,'admin/account_sheet.html',{'account_rows':rows,'q':q,'payment_status':status_filter,'month_filter':month_filter,'paid_count':paid_count,'unpaid_count':unpaid_count,'partial_count':partial_count,'total_paid':total_paid,'total_interest':total_interest,'total_principal':total_principal,'week_columns':range(1,max((len(r['weeks']) for r in rows),default=0)+1),'collectors':User.objects.filter(role='COLLECTOR',is_active=True).order_by('first_name','last_name') if request.user.role == 'ADMIN' else []})
+
+
 @role_required('ADMIN','COLLECTOR')
 @_collector_permission_required('can_view_assigned_accounts')
 def overdue_emis(request):
@@ -2185,12 +2320,27 @@ def notifications(request):
         own_qs = own_qs.filter(read=True)
     elif status_filter != 'all':
         status_filter = 'all'
+    payment_filter = request.GET.get('payment', 'all').lower()
+    if payment_filter == 'paid':
+        own_qs = own_qs.filter(Q(title__icontains='payment verified') | Q(title__icontains='· paid'))
+    elif payment_filter == 'partial':
+        own_qs = own_qs.filter(title__icontains='· partial paid')
+    elif payment_filter == 'unpaid':
+        own_qs = own_qs.filter(
+            Q(title__icontains='payment due') | Q(title__icontains='payment overdue') |
+            Q(title__icontains='· unpaid')
+        )
+    elif payment_filter != 'all':
+        payment_filter = 'all'
     global_history = None
     if request.user.role == 'ADMIN':
         global_history = Notification.objects.select_related('user').order_by('-created_at')[:300]
     return render(request, 'shared/notifications.html', {
         'notifications': own_qs[:200], 'global_history': global_history,
-        'status_filter': status_filter,
+        'status_filter': status_filter, 'payment_filter': payment_filter,
+        'paid_notification_count': Notification.objects.filter(user=request.user).filter(Q(title__icontains='payment verified') | Q(title__icontains='· paid')).values('message').distinct().count(),
+        'partial_notification_count': Notification.objects.filter(user=request.user, title__icontains='· partial paid').values('message').distinct().count(),
+        'unpaid_notification_count': Notification.objects.filter(user=request.user).filter(Q(title__icontains='payment due') | Q(title__icontains='payment overdue') | Q(title__icontains='· unpaid')).values('message').distinct().count(),
         'unread_count': Notification.objects.filter(user=request.user, read=False).count(),
     })
 

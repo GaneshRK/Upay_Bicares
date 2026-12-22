@@ -46,9 +46,10 @@
                   {% if collector_access.can_view_applications %}<li class="nav-item"><a class="nav-link" href="/management/applications/">Applications</a></li>{% endif %}
                   {% if collector_access.can_record_collections %}<li class="nav-item"><a class="nav-link" href="/collector/cash-collection/">Cash Collection</a></li>{% endif %}
                   {% if collector_access.can_view_payments %}<li class="nav-item"><a class="nav-link" href="/management/payments/">Payments</a></li>{% endif %}
-                  {% if collector_access.can_view_assigned_accounts %}<li class="nav-item"><a class="nav-link" href="/management/overdue-emis/">Overdue EMIs</a></li>{% endif %}
+                  {% if collector_access.can_view_assigned_accounts %}<li class="nav-item"><a class="nav-link" href="/management/overdue-emis/">Overdue EMIs</a></li><li class="nav-item"><a class="nav-link" href="{% url 'account_sheet' %}">Account Sheet</a></li>{% endif %}
 
                 {% else %}
+                  <li class="nav-item"><a class="nav-link" href="{% url 'account_sheet' %}">Account Sheet</a></li>
                   <li class="nav-item"><a class="nav-link" href="{% url 'system_settings' %}">System Settings</a></li>
                   <li class="nav-item"><a class="nav-link" href="{% url 'customers' %}">Customers</a></li>
                   <li class="nav-item"><a class="nav-link" href="/management/applications/">Applications</a></li>
@@ -107,17 +108,14 @@
           </div>
         </div>
         <div class="footer-bottom mt-4 pt-3">
-          <span id="copyright"></span>
-          <!-- <span class="footer-credit">Developed by {% if developer_website_url %}<a href="{{ developer_website_url }}" target="_blank" rel="noopener noreferrer">Ram Ganesh</a>{% else %}<strong>Ram Ganesh</strong>{% endif %}</span> -->
+          <span>© 2026 UPAY BICARES PRIVATE LIMITED. All rights reserved.</span>
+          <span class="footer-credit">Developed by {% if developer_website_url %}<a href="{{ developer_website_url }}" target="_blank" rel="noopener noreferrer">Ram Ganesh</a>{% else %}<strong>Ram Ganesh</strong>{% endif %}</span>
         </div>
       </div>
       <!-- DEVELOPER_WEBSITE_URL: configure this value in the server environment; keep this integration marker hidden from the visible page. -->
     </footer>
   </div>
-  <script>
-    document.getElementById("copyright").innerHTML =
-      `© ${new Date().getFullYear()} UPAY BICARES PRIVATE LIMITED. All rights reserved.`;
-  </script>
+
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
   <script src="{% static 'js/app.js' %}"></script>
 </body>

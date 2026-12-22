@@ -27,6 +27,12 @@
       <a class="btn {% if status_filter == 'unread' %}btn-primary{% else %}btn-outline-primary{% endif %}" href="?status=unread">Unread</a>
       <a class="btn {% if status_filter == 'read' %}btn-primary{% else %}btn-outline-primary{% endif %}" href="?status=read">Read</a>
     </div>
+    <div class="btn-group btn-group-sm mt-2" role="group" aria-label="Payment notification filter">
+      <a class="btn {% if payment_filter == 'all' %}btn-primary{% else %}btn-outline-primary{% endif %}" href="?status={{ status_filter }}&amp;payment=all">All payment updates</a>
+      <a class="btn {% if payment_filter == 'paid' %}btn-primary{% else %}btn-outline-primary{% endif %}" href="?status={{ status_filter }}&amp;payment=paid">Paid ({{ paid_notification_count }})</a>
+      <a class="btn {% if payment_filter == 'partial' %}btn-primary{% else %}btn-outline-primary{% endif %}" href="?status={{ status_filter }}&amp;payment=partial">Partial Paid ({{ partial_notification_count }})</a>
+      <a class="btn {% if payment_filter == 'unpaid' %}btn-primary{% else %}btn-outline-primary{% endif %}" href="?status={{ status_filter }}&amp;payment=unpaid">Unpaid ({{ unpaid_notification_count }})</a>
+    </div>
   </div>
   <div class="list-group list-group-flush">
     {% for item in notifications %}

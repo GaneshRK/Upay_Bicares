@@ -9,7 +9,7 @@ from django.utils import timezone
 
 from .forms import PaymentForm, CashCollectionForm, CollectorCreationForm
 from .models import ActiveCollectorAssignment, AuditLog, CollectorGroup, CollectorLoanPermission, Installment, Loan, LoanApplication, Notification, Payment, PaymentAllocation, SystemConfiguration, User
-from .services import allocate_payment, next_payment_amount, sync_loan_repayment_status
+from .services import allocate_payment, next_payment_amount, sync_loan_repayment_status, weekly_collection_status, send_weekly_collection_notifications, update_weekly_collection_notifications
 from .storage import PrivateDocumentStorage
 
 
@@ -1325,3 +1325,103 @@ class Stage7SearchAndPaginationTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.context['page_obj'].paginator.count, 28)
         self.assertEqual(len(response.context['customers']), 25)
+
+
+class WeeklyCollectionNotificationAndHistoryTests(TestCase):
+    def setUp(self):
+        self.today = timezone.localdate()
+        self.customer = User.objects.create_user(
+            username='weekly-customer@example.test', email='weekly-customer@example.test',
+            password='StrongCustomerPass!234', role='CUSTOMER',
+        )
+        self.collector = User.objects.create_user(
+            username='weekly-collector@example.test', email='weekly-collector@example.test',
+            password='StrongCollectorPass!234', role='COLLECTOR',
+        )
+        self.admin = User.objects.create_superuser(
+            username='weekly-admin@example.test', email='weekly-admin@example.test',
+            password='StrongAdminPass!234',
+        )
+        self.loan = Loan.objects.create(
+            customer=self.customer, principal=Decimal('1000.00'),
+            total_interest=Decimal('600.00'), total_payable=Decimal('1600.00'),
+            duration=3, frequency='WEEKLY', start_date=self.today,
+            assigned_collector=self.collector,
+        )
+
+    def test_due_day_notification_and_status_refresh(self):
+        installment = Installment.objects.create(
+            loan=self.loan, number=1, due_date=self.today,
+            scheduled_amount=Decimal('500.00'),
+            principal_component=Decimal('330.00'),
+            interest_component=Decimal('170.00'),
+        )
+        Payment.objects.create(
+            loan=self.loan, customer=self.customer, amount=Decimal('200.00'),
+            method='CASH', status='VERIFIED',
+            notes=f'BANK_RECEIVED_DATE:{self.today.isoformat()}',
+            verified_by=self.admin, verified_at=timezone.now(),
+        )
+        snapshot = weekly_collection_status(self.loan, installment)
+        self.assertEqual(snapshot['status'], 'Partial Paid')
+        self.assertEqual(snapshot['balance'], Decimal('300.00'))
+
+        result = send_weekly_collection_notifications('midnight', today=self.today)
+        self.assertEqual(result['checked'], 1)
+        self.assertEqual(result['sent'], 2)  # Admin and assigned Collector.
+        repeated = send_weekly_collection_notifications('midnight', today=self.today)
+        self.assertEqual(repeated['sent'], 0)
+
+        Payment.objects.create(
+            loan=self.loan, customer=self.customer, amount=Decimal('300.00'),
+            method='CASH', status='VERIFIED',
+            notes=f'BANK_RECEIVED_DATE:{self.today.isoformat()}',
+            verified_by=self.admin, verified_at=timezone.now(),
+        )
+        update_weekly_collection_notifications(self.loan, self.today)
+        self.assertTrue(
+            Notification.objects.filter(
+                user=self.admin, title__contains='Week 1 · ' + self.loan.display_loan_id + ' · Paid'
+            ).exists()
+        )
+
+    def test_revised_interest_does_not_rewrite_historical_payment_splits(self):
+        first_due = self.today - timedelta(days=14)
+        # Two retired historical weeks keep their original interest components.
+        Installment.objects.create(
+            loan=self.loan, number=1, schedule_version=1, is_current=False,
+            due_date=first_due, scheduled_amount=Decimal('500.00'),
+            principal_component=Decimal('330.00'), interest_component=Decimal('170.00'),
+        )
+        Installment.objects.create(
+            loan=self.loan, number=2, schedule_version=1, is_current=False,
+            due_date=first_due + timedelta(days=7), scheduled_amount=Decimal('500.00'),
+            principal_component=Decimal('330.00'), interest_component=Decimal('170.00'),
+        )
+        # The new active week has a revised interest component of ₹260.
+        Installment.objects.create(
+            loan=self.loan, number=3, schedule_version=2, is_current=True,
+            due_date=first_due + timedelta(days=14), scheduled_amount=Decimal('500.00'),
+            principal_component=Decimal('240.00'), interest_component=Decimal('260.00'),
+        )
+        for amount, received in (
+            (Decimal('500.00'), first_due),
+            (Decimal('500.00'), first_due + timedelta(days=7)),
+            (Decimal('500.00'), first_due + timedelta(days=14)),
+        ):
+            Payment.objects.create(
+                loan=self.loan, customer=self.customer, amount=amount,
+                method='CASH', status='VERIFIED',
+                notes=f'BANK_RECEIVED_DATE:{received.isoformat()}',
+                verified_by=self.admin, verified_at=timezone.now(),
+            )
+        from .financial_ledger import build_loan_ledger
+        ledger = build_loan_ledger(self.loan, as_of=self.today)
+        splits = ledger['payment_splits']
+        ordered = sorted(splits.values(), key=lambda row: row['received_date'])
+        self.assertEqual(ordered[0]['interest_paid'], '170.00')
+        self.assertEqual(ordered[0]['principal_reduction'], '330.00')
+        self.assertEqual(ordered[1]['interest_paid'], '170.00')
+        self.assertEqual(ordered[1]['principal_reduction'], '330.00')
+        self.assertEqual(ordered[2]['interest_paid'], '260.00')
+        self.assertEqual(ordered[2]['principal_reduction'], '240.00')
